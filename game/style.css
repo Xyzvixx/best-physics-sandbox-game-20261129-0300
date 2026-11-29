@@ -1,0 +1,55 @@
+/* SCRAPFORGE — style.css. The game draws everything on one canvas; this
+   sheet only frames the page around it (Sunlit Foundry Enamel: cream
+   paper, safety orange, teal, brass). No web fonts, no network. */
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: #2b2620;
+  height: 100%;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  font-family: "Trebuchet MS", "Segoe UI", Verdana, sans-serif;
+}
+
+/* Visually-hidden live region: screen readers hear game status updates. */
+#status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+#game {
+  display: block;
+  flex: 0 0 auto;
+  /* The 160vh cap keeps the full 1280x800 canvas visible on short
+     viewports. Without it, a 1280x720 window showed the canvas at 1280
+     wide (800 tall), overflowing the viewport height and hiding the
+     toolbar with no way to scroll to it. width <= 160vh means
+     height <= 100vh, since the canvas is 1280:800 = 8:5. */
+  width: min(1280px, 100vw, 160vh);
+  height: auto;
+  aspect-ratio: 1280 / 800;
+  background: #ffe9b8;
+  box-shadow: 0 0 0 4px #d8af57, 0 18px 48px rgba(0, 0, 0, 0.55);
+  image-rendering: auto;
+  touch-action: none;
+}
+
+@supports (height: 100dvh) {
+  body {
+    height: 100dvh;
+  }
+
+  #game {
+    width: min(1280px, 100vw, 160dvh);
+  }
+}
