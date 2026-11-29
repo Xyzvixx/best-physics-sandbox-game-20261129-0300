@@ -1,798 +1,893 @@
 // SCRAPFORGE — build.js
-// Build mode: placing, welding, deleting, copying, mirroring, undo/redo.
-// The player works with a `placed` list (plain data: part id, x, y, angle);
-// the physics world is COMPILED from that list whenever it changes, so
-// undo is just "restore the previous list and recompile". Nothing here
-// runs the simulation — build and run are separate phases.
 //
-// Welding: when a new part's endpoint lands within WELD_RADIUS of an
-// existing point, the two merge into one shared point mass, so force
-// flows through the joint. Triangles hold; rectangles fold.
+// The construction bench: everything the player builds before a run.
+// A build session holds the list of placed parts (the blueprint), the
+// sandbox props staged alongside it, the undo/redo history, and the
+// free-loaner inventory the current trial grants. Nothing here steps
+// the simulation; it only turns a blueprint into a physics world
+// (compileBuild) and back into JSON (serializeBuild / loadBuild).
 //
-// Loaners derive from placements (syncLoaners): the remaining free count
-// is the trial's loaner count minus the loaners already placed, so undo,
-// redo and delete can never leave the inventory out of sync (v1.1 kept a
-// separate counter that only placePart decremented).
+// The rules that matter, in one place:
+//  - Parts snap to the 16 px grid. Beams are placed with two clicks
+//    (the first click arms a pending end); point parts place at once.
+//  - A part is free while a loaner of its kind remains, otherwise it
+//    must be owned (researched) and paid for from the trial allowance.
+//  - Beam ends weld to the nearest existing joint within 14 px, so a
+//    structure built joint-to-joint is one connected machine. An
+//    anchor foot pins the joint it lands on, but only on a real
+//    foundation: a ground segment within 8 px vertically.
+//  - Welded joints share mass: each beam feeds half its mass into
+//    each endpoint, each point part feeds its whole mass in. A pinned
+//    joint stays immovable whatever is welded onto it.
+//  - Every edit is validated by trial-compiling the result first, so
+//    a bad placement, copy, mirror or delete is refused cleanly and
+//    the blueprint and its history are left exactly as they were.
+//
+// Coordinates are canvas pixels (1280 x 800, y down, ground y = 600).
 
 import {
-  GRID, WELD_RADIUS, UNDO_DEPTH, GROUND_Y, CANVAS_WIDTH, CANVAS_HEIGHT,
+  CANVAS_WIDTH,
+  CANVAS_HEIGHT,
+  GRID,
+  WELD_RADIUS,
+  UNDO_DEPTH,
+  GROUND_Y,
 } from './config.js';
-import { partById, instantiatePart, beamKindForPart } from './parts.js';
-import { createWorld, addPoint, addBeam, removePoint } from './physics.js';
-import { clamp, closestOnSegment } from './math.js';
+import { createWorld, addPoint, addBeam } from './physics.js';
+import { partById, beamKindForPart } from './parts.js';
 import { groundsForTrial } from './yards.js';
+import { closestOnSegment } from './math.js';
 
+// Schema stamped on every saved layout. Older placement-only arrays
+// (no schema wrapper) still load; anything with a different schema
+// string is refused outright.
+export const LAYOUT_SCHEMA = 'scrapforge-build/2';
+
+// Sandbox props are loose balls and crates, not structure. The cap
+// keeps a sandbox session from spawning an unbounded pile.
+export const SANDBOX_PROP_CAP = 64;
+
+// How far a copied part jumps from its original (one nudge right).
+const COPY_SHIFT_X = 32;
+
+// How close the mouse must be to a beam's centreline to grab it.
+const BEAM_GRAB_PX = 10;
+
+// How close the mouse must be to a balloon's string to grab it.
+const STRING_GRAB_PX = 6;
+
+// ---------------------------------------------------------------------------
+// Sessions
+// ---------------------------------------------------------------------------
+
+// The ground a session builds on: the trial's cliffs/apron, or the
+// full apron when there is no trial (sandbox, or a bare probe object).
+function sessionGrounds(session) {
+  if (session && Array.isArray(session.grounds)) return session.grounds;
+  if (session && session.trial) return groundsForTrial(session.trial);
+  return [{ x1: 0, y: GROUND_Y, x2: CANVAS_WIDTH }];
+}
+
+// Fresh build session for a trial, or for the sandbox when trial is
+// null. The save may be null in headless tests; ownership then simply
+// finds nothing owned. Loaners are derived from the placements right
+// away, so a new session already knows what is free.
 export function createBuildSession(trial, save) {
   const session = {
-    trial,
-    save,
-    placed: [], // { uid, partId, x, y, angle, loaner? }
+    trial: trial || null,
+    save: save || null,
+    placed: [],
+    sandboxProps: [],
     nextUid: 1,
+    // First toolbar slot selected, so the yard is usable immediately.
     selectedPartId: 'scrap-beam',
-    angle: 0, // beam angle in radians (Q/E rotate by 15°, R by 90°)
-    pending: null, // { x, y } first endpoint of a beam being placed
-    ghost: null, // { x, y } current ghost endpoint for preview
+    selectedUid: null,
+    // Current rotation for point parts (Q/E step it, R jumps 90 deg).
+    angle: 0,
+    // Armed first end of a two-click beam, { x, y, partId }, or null.
+    pending: null,
+    allowance: trial ? trial.allowance : 4000,
+    partsCap: trial ? trial.partsCap : 96,
+    loanerRemaining: {},
+    loanerTypes: new Set(),
     undoStack: [],
     redoStack: [],
-    allowance: trial ? trial.allowance : 4000,
-    spent: 0,
-    partsCap: trial ? trial.partsCap : 128,
-    selectedUid: null, // placed part selected for delete/copy
-    // Loaners: free parts the trial includes (trial.loaners, e.g. two
-    // pistons on trial 7). loanerRemaining counts how many of each part
-    // id are still free to place; placed loaners cost 0 build bolts.
-    // Derived from `placed` by syncLoaners — never edited directly.
-    loanerRemaining: {},
-    loanerTypes: new Set(trial ? trial.loaners || [] : []),
-    // Sandbox props (balls/crates) staged during sandbox building; they
-    // survive a recompile so a run actually tests them (v1.1 dropped
-    // them when startRun recompiled the world).
-    sandboxProps: [],
-    // Explanation for a rejected boolean edit operation (deletePlaced
-    // sets it when the remaining layout fails welded validation).
-    lastBuildError: '',
-    // Simulation seed override (shots set this so the staged world uses
-    // the seed the shot metadata reports; normal play leaves it unset
-    // and compileBuild uses its `seed` argument).
-    simSeed: undefined,
+    lastBuildError: null,
+    // Last serialized form, so the app can persist only on change.
+    layoutSnapshot: null,
+    // Seed the world should run with when set (screenshot staging);
+    // null means "use the seed the caller passes to compileBuild".
+    simSeed: null,
+    grounds: trial
+      ? groundsForTrial(trial)
+      : [{ x1: 0, y: GROUND_Y, x2: CANVAS_WIDTH }],
   };
-  // Seed the derived loaner counts now (the toolbar reads them before
-  // any placement happens).
   syncLoaners(session);
   return session;
 }
 
+// ---------------------------------------------------------------------------
+// Loaners
+// ---------------------------------------------------------------------------
+
+// Recompute the free inventory from the trial grant minus the loaner
+// parts actually placed. Counting loaner-flagged placements (not all
+// placements of that kind) matters: deleting a paid copy must not
+// refund a loaner, and deleting a loaner must free exactly one.
+function syncLoaners(session) {
+  const grants = {};
+  const types = new Set();
+  const loaners = (session.trial && session.trial.loaners) || [];
+  for (const id of loaners) {
+    grants[id] = (grants[id] || 0) + 1;
+    types.add(id);
+  }
+  const remaining = { ...grants };
+  for (const entry of session.placed || []) {
+    if (!entry.loaner) continue;
+    if (remaining[entry.partId] === undefined) continue;
+    remaining[entry.partId] = Math.max(0, remaining[entry.partId] - 1);
+  }
+  session.loanerRemaining = remaining;
+  session.loanerTypes = types;
+}
+
+// Does the session's save own this part outright?
+function ownsPart(session, partId) {
+  const owned = session && session.save && session.save.owned;
+  return Array.isArray(owned) && owned.includes(partId);
+}
+
+// Refundable build bolts spent by the current blueprint. Loaner parts
+// cost nothing; everything else costs its catalog build price.
 export function buildCost(session) {
   let total = 0;
-  for (const placed of session.placed) {
-    if (placed.loaner) continue; // loaners are free to place
-    const part = partById(placed.partId);
-    if (part) total += part.build;
+  for (const entry of (session && session.placed) || []) {
+    if (entry.loaner) continue;
+    const part = partById(entry.partId);
+    if (part) total += part.build || 0;
   }
   return total;
 }
 
-export function partsUsed(session) {
-  return session.placed.length;
-}
+// ---------------------------------------------------------------------------
+// History (undo / redo)
+// ---------------------------------------------------------------------------
 
-// Recompute the free-loaner counts from the placements: the trial grants
-// N of each loaner type; every placed loaner consumes one. Called after
-// every mutation (place / delete / undo / redo / copy / mirror / load).
-export function syncLoaners(session) {
-  const remaining = {};
-  const granted = session.trial ? session.trial.loaners || [] : [];
-  for (const id of granted) {
-    remaining[id] = (remaining[id] || 0) + 1;
-  }
-  session.loanerTypes = new Set(Object.keys(remaining));
-  for (const placed of session.placed) {
-    if (placed.loaner) {
-      remaining[placed.partId] = Math.max(
-        0, (remaining[placed.partId] || 0) - 1,
-      );
-    }
-  }
-  session.loanerRemaining = remaining;
-}
-
-export function snapToGrid(v) {
-  return Math.round(v / GRID) * GRID;
-}
-
-// Find an existing point within weld radius of (x, y), or null.
-export function weldTarget(world, x, y) {
-  let best = null;
-  let bestDist = WELD_RADIUS;
-  for (const p of world.points) {
-    const d = Math.hypot(p.x - x, p.y - y);
-    if (d < bestDist) {
-      bestDist = d;
-      best = p;
-    }
-  }
-  return best;
-}
-
-// Ground segments the session builds on (the trial's cliffs, or the full
-// apron in the sandbox). Anchors must sit on one of these.
-function groundsForSession(session) {
-  return session.trial
-    ? groundsForTrial(session.trial)
-    : [{ x1: 0, y: GROUND_Y, x2: CANVAS_WIDTH }];
-}
-
-// The ground segment under (x, y), if the point sits on a foundation:
-// within the segment's x-range and within 8 px of its height.
-function groundUnder(grounds, x, y) {
-  return grounds.find((g) =>
-    x >= g.x1 && x <= g.x2 && Math.abs(y - g.y) <= 8
-  ) || null;
-}
-
-// Validate the geometry the physics compiler will actually produce.
-// Raw endpoint equality is insufficient: different coordinates may
-// weld onto the same joints, and removing a joint provider can change
-// how later placements weld.
-//
-// Compilation only creates a temporary world. A rejected edit changes
-// neither placements, allowance, uid allocation nor undo history.
-function compiledBuildProblem(session, placed) {
-  try {
-    compileBuild(
-      { ...session, placed },
-      {
-        grounds: groundsForSession(session),
-        windTarget: 0,
-      },
-      1,
-    );
-    return '';
-  } catch (error) {
-    return error instanceof Error
-      ? error.message
-      : 'The edit produces an invalid welded structure.';
-  }
-}
-
-// Why a part cannot be placed right now ('' = it can). Checks the cap,
-// ownership/loaners and the allowance — not the position (anchors and
-// duplicates are checked by appendPlacement, which knows the candidate).
-function placementBlocker(session, part) {
-  syncLoaners(session);
-  if (session.placed.length >= session.partsCap) {
-    return `Part cap reached (${session.partsCap}).`;
-  }
-  const free = (session.loanerRemaining[part.id] || 0) > 0;
-  const owned = session.save && session.save.owned.includes(part.id);
-  if (!free && !owned) {
-    return `${part.name}: loaners exhausted. Research its license to add more.`;
-  }
-  if (!free && buildCost(session) + part.build > session.allowance) {
-    return `Not enough allowance (${part.build} bolts needed).`;
-  }
-  return '';
-}
-
-export function canAfford(session, part) {
-  return placementBlocker(session, part) === '';
-}
-
-export const SANDBOX_PROP_CAP = 64;
-
-// Construction history includes staged test props as well as parts.
-// Live simulation objects remain separate copies made by compileBuild.
-function buildSnapshot(session) {
-  return JSON.stringify({
-    placed: session.placed,
+// A history entry is a plain-JSON snapshot of both editable lists, so
+// part edits and prop edits share one chronological timeline and an
+// undo never resurrects a stale object reference.
+function snapshotOf(session) {
+  return JSON.parse(JSON.stringify({
+    placed: session.placed || [],
     sandboxProps: session.sandboxProps || [],
-  });
+  }));
 }
 
-function restoreBuildSnapshot(session, serialized) {
-  const snapshot = JSON.parse(serialized);
-
-  // Accept the former placement-only history representation too.
-  if (Array.isArray(snapshot)) {
-    session.placed = snapshot;
-    session.sandboxProps = session.sandboxProps || [];
+// Accept both the current { placed, sandboxProps } snapshot and a bare
+// placement array (the legacy shape), so old history still restores.
+function restoreSnapshot(session, snap) {
+  if (Array.isArray(snap)) {
+    session.placed = JSON.parse(JSON.stringify(snap));
+    session.sandboxProps = [];
   } else {
-    session.placed = snapshot.placed;
-    session.sandboxProps = snapshot.sandboxProps || [];
+    session.placed = JSON.parse(JSON.stringify(snap.placed || []));
+    session.sandboxProps = JSON.parse(
+      JSON.stringify(snap.sandboxProps || []),
+    );
   }
-
-  session.selectedUid = null;
   session.pending = null;
   syncLoaners(session);
 }
 
-function recordUndo(session) {
-  session.undoStack.push(buildSnapshot(session));
-  if (session.undoStack.length > UNDO_DEPTH) {
-    session.undoStack.shift();
-  }
+// Record the pre-edit state and clear the redo trail. Called only by
+// edits that are about to succeed — a refused edit must not touch
+// either stack.
+function pushHistory(session) {
+  session.undoStack.push(snapshotOf(session));
+  if (session.undoStack.length > UNDO_DEPTH) session.undoStack.shift();
   session.redoStack.length = 0;
 }
 
 export function undoBuild(session) {
-  if (session.undoStack.length === 0) return false;
-
-  session.redoStack.push(buildSnapshot(session));
-  restoreBuildSnapshot(session, session.undoStack.pop());
+  if (!session.undoStack.length) return false;
+  session.redoStack.push(snapshotOf(session));
+  restoreSnapshot(session, session.undoStack.pop());
   return true;
 }
 
 export function redoBuild(session) {
-  if (session.redoStack.length === 0) return false;
-
-  session.undoStack.push(buildSnapshot(session));
-  if (session.undoStack.length > UNDO_DEPTH) {
-    session.undoStack.shift();
-  }
-
-  restoreBuildSnapshot(session, session.redoStack.pop());
+  if (!session.redoStack.length) return false;
+  session.undoStack.push(snapshotOf(session));
+  restoreSnapshot(session, session.redoStack.pop());
   return true;
 }
 
-export function stageSandboxProp(session, prop) {
-  if (session.trial) {
-    return {
-      ok: false,
-      reason: 'Loose props are available in the sandbox.',
-    };
+// ---------------------------------------------------------------------------
+// Compiling a blueprint into a physics world
+// ---------------------------------------------------------------------------
+
+// Is (x, y) on a permitted foundation — a ground segment whose line is
+// within 8 px vertically? The x range is inclusive, so an anchor on a
+// cliff edge (the segment's own endpoint) still counts.
+function onFoundation(grounds, x, y) {
+  for (const g of grounds || []) {
+    if (x >= g.x1 && x <= g.x2 && Math.abs(y - g.y) <= 8) return true;
   }
-
-  const valid =
-    prop &&
-    ['x', 'y', 'px', 'py', 'r'].every(
-      (key) => Number.isFinite(prop[key]),
-    ) &&
-    prop.r > 0 &&
-    prop.x - prop.r >= 0 &&
-    prop.x + prop.r <= CANVAS_WIDTH &&
-    prop.y - prop.r >= 0 &&
-    prop.y + prop.r <= CANVAS_HEIGHT;
-
-  if (!valid) {
-    return {
-      ok: false,
-      reason: 'The whole prop must stay inside the yard.',
-    };
-  }
-
-  if (session.sandboxProps.length >= SANDBOX_PROP_CAP) {
-    return {
-      ok: false,
-      reason:
-        `Prop cap reached (${SANDBOX_PROP_CAP}). ` +
-        'Hover a prop and press Delete to remove it.',
-    };
-  }
-
-  recordUndo(session);
-  session.sandboxProps.push({ ...prop });
-  return { ok: true, reason: '' };
-}
-
-export function deleteSandboxPropAt(session, x, y) {
-  if (session.trial) return false;
-
-  // Reverse drawing order: target the uppermost visible staged prop.
-  for (let i = session.sandboxProps.length - 1; i >= 0; i--) {
-    const prop = session.sandboxProps[i];
-    const margin = 4;
-
-    const hit = prop.isCrate
-      ? (
-        Math.abs(x - prop.x) <= prop.r + margin &&
-        Math.abs(y - prop.y) <= prop.r + margin
-      )
-      : Math.hypot(x - prop.x, y - prop.y) <= prop.r + margin;
-
-    if (!hit) continue;
-
-    recordUndo(session);
-    session.sandboxProps.splice(i, 1);
-    return true;
-  }
-
   return false;
 }
 
-// The single choke point for adding a placement: checks the problem,
-// the anchor foundation and duplicates, marks the loaner flag, pushes
-// and re-syncs. Copy / load route through here too, so they cannot
-// bypass the allowance or duplicate rules.
-function appendPlacement(session, part, candidate) {
-  // Placement, copy and load share this validation boundary. The whole
-  // part must stay inside the yard: copying a beam ending at x = 1280
-  // used to create an endpoint at 1312, spend allowance and persist an
-  // inaccessible placement (no bounds check existed here).
-  const insideYard = (x, y) =>
-    Number.isFinite(x) && Number.isFinite(y) &&
-    x >= 0 && x <= CANVAS_WIDTH && y >= 0 && y <= CANVAS_HEIGHT;
-  if (!insideYard(candidate.x, candidate.y)) {
-    return { ok: false, reason: 'The whole part must stay inside the yard.' };
-  }
-  if (part.kind === 'beam' && !insideYard(candidate.x2, candidate.y2)) {
-    return { ok: false, reason: 'Both beam ends must stay inside the yard.' };
-  }
-  const blocker = placementBlocker(session, part);
-  if (blocker) return { ok: false, reason: blocker };
-  if (part.kind === 'anchor') {
-    const ground = groundUnder(
-      groundsForSession(session), candidate.x, candidate.y,
-    );
-    if (!ground) {
-      return { ok: false, reason: 'Anchor feet must sit on a real foundation.' };
+// Compile the session's placements into a fresh world. Throws on the
+// first structural problem it meets — an unknown part, a beam whose
+// ends weld to one joint, a beam duplicating an existing welded pair,
+// or an anchor off its foundation — so callers can validate a layout
+// by trial-compiling it and refusing the edit when it throws.
+//
+// Welding: each endpoint looks for the nearest existing joint within
+// the weld radius and reuses it; otherwise a new joint is born there.
+// Mass is tallied per joint as placements land, then applied once at
+// the end, so a joint shared by several members gets exactly one
+// inverse mass. Pinned joints keep inverse mass zero no matter what
+// is welded onto them.
+export function compileBuild(session, options, seedArg) {
+  const opts = options || {};
+  const grounds = opts.grounds || sessionGrounds(session);
+  const seed = session && session.simSeed !== undefined && session.simSeed !== null
+    ? session.simSeed
+    : (seedArg ?? 1);
+  const world = createWorld(seed);
+  world.grounds = grounds;
+  world.windTarget = opts.windTarget || 0;
+
+  // Joint -> total kilograms welded into it.
+  const jointMass = new Map();
+
+  function nearestJoint(x, y) {
+    let best = null;
+    let bestDist = WELD_RADIUS;
+    for (const p of world.points) {
+      const d = Math.hypot(p.x - x, p.y - y);
+      if (d <= bestDist) {
+        best = p;
+        bestDist = d;
+      }
     }
-    candidate.y = ground.y;
-  }
-  const loaner =
-    (session.loanerRemaining[part.id] || 0) > 0;
-
-  const placement = {
-    ...candidate,
-    uid: session.nextUid,
-    partId: part.id,
-    loaner,
-  };
-
-  // Validate the welded topology the compiler will actually produce:
-  // two beams with different raw coordinates can weld onto the same
-  // two joints, and a beam can weld both ends into one joint. Either
-  // used to pass placement validation and then silently not exist as a
-  // second constraint (addBeam returns the existing beam and the
-  // compile overwrote its partId while keeping the old breakStrain).
-  const problem = compiledBuildProblem(
-    session,
-    [...session.placed, placement],
-  );
-
-  if (problem) {
-    return { ok: false, reason: problem };
+    return best;
   }
 
-  recordUndo(session);
-  session.nextUid += 1;
-  session.placed.push(placement);
-  syncLoaners(session);
-
-  return { ok: true, reason: '' };
-}
-
-// Place a part at (x, y). For beams, the first click sets the pending
-// endpoint and the second completes the beam. Returns a result object
-// { ok, reason } — the UI announces `reason` on failure.
-export function placePart(session, part, x, y) {
-  if (!Number.isFinite(x) || !Number.isFinite(y)) {
-    return { ok: false, reason: 'Invalid placement.' };
-  }
-  x = snapToGrid(x);
-  y = snapToGrid(y);
-  if (part.kind === 'beam') {
-    if (!session.pending) {
-      session.pending = { x, y };
-      return { ok: true, reason: 'First end set — click the other end.' };
+  // Find the joint for a new member end, or create one. `kg` is what
+  // this member contributes to the joint's mass; `radius` is the joint
+  // radius when the joint is brand new (a welded-to joint keeps the
+  // radius it already has).
+  function takeJoint(x, y, kg, radius) {
+    const found = nearestJoint(x, y);
+    if (found) {
+      jointMass.set(found, (jointMass.get(found) || 0) + kg);
+      return found;
     }
-    const x1 = session.pending.x;
-    const y1 = session.pending.y;
-    session.pending = null;
-    const len = Math.hypot(x - x1, y - y1);
-    if (len < GRID) return { ok: false, reason: 'Too short — drag further.' };
-    if (len > part.length * 1.6) return { ok: false, reason: 'Too long for one part.' };
-    return appendPlacement(session, part, {
-      x: x1,
-      y: y1,
-      x2: x,
-      y2: y,
-      angle: Math.atan2(y - y1, x - x1),
-      length: len,
+    const p = addPoint(world, x, y, 1, radius);
+    if (!p) throw new Error('World point capacity reached');
+    jointMass.set(p, kg);
+    return p;
+  }
+
+  const placed = (session && Array.isArray(session.placed))
+    ? session.placed
+    : [];
+  for (const entry of placed) {
+    const part = partById(entry.partId);
+    if (!part) throw new Error(`Unknown part ${entry.partId}`);
+    // A corrupt placement (NaN coordinates from a bad save) must
+    // fail the compile loudly instead of silently building a world
+    // with a joint at nowhere — the trial compile in the edit path
+    // turns this into a clean refusal.
+    if (!Number.isFinite(entry.x) || !Number.isFinite(entry.y)) {
+      throw new Error(`Placement ${entry.partId} has no valid position`);
+    }
+    const x = entry.x;
+    const y = entry.y;
+
+    if (part.kind === 'beam') {
+      if (!Number.isFinite(entry.x2) || !Number.isFinite(entry.y2)) {
+        throw new Error('Beam placement needs both ends');
+      }
+      const a = takeJoint(x, y, part.mass / 2, 4);
+      const b = takeJoint(entry.x2, entry.y2, part.mass / 2, 4);
+      if (a === b) {
+        throw new Error('Both beam ends weld to the same joint');
+      }
+      for (const old of world.beams) {
+        const samePair = (old.a === a && old.b === b) ||
+          (old.a === b && old.b === a);
+        if (samePair) {
+          throw new Error('A beam already joins those welded joints');
+        }
+      }
+      const beam = addBeam(
+        world, a, b, beamKindForPart(part), part.breakStrain,
+      );
+      if (!beam) throw new Error('World beam capacity reached');
+      beam.partId = part.id;
+      // A servo holds the length it was placed at, never breathing.
+      if (part.id === 'servo-piston') {
+        beam.pistonMin = beam.rest;
+        beam.pistonMax = beam.rest;
+      }
+    } else if (part.kind === 'wheel') {
+      const p = takeJoint(x, y, part.mass, part.radius);
+      world.wheels.push({
+        point: p,
+        radius: part.radius,
+        motor: part.motor || 0,
+        spin: 0,
+        grip: 0.9,
+      });
+    } else if (part.kind === 'rocket') {
+      const p = takeJoint(x, y, part.mass, 5);
+      world.rockets.push({
+        point: p,
+        angle: entry.angle || 0,
+        thrust: part.thrust,
+        fuel: part.fuelTicks,
+        fuelMax: part.fuelTicks,
+        lit: false,
+      });
+    } else if (part.kind === 'balloon') {
+      const p = takeJoint(x, y, part.mass, 5);
+      world.balloons.push({ point: p, lift: part.lift, popped: false });
+    } else if (part.kind === 'anchor') {
+      if (!onFoundation(grounds, x, y)) {
+        throw new Error(
+          `Anchor at (${x}, ${y}) is not on a permitted foundation`,
+        );
+      }
+      const p = takeJoint(x, y, part.mass, 5);
+      p.pinned = true;
+      p.invMass = 0;
+    } else {
+      throw new Error(`Unknown part kind ${part.kind}`);
+    }
+  }
+
+  // One inverse mass per joint from the tallied total. Pinned wins:
+  // a foundation joint never moves, however heavy its welds are.
+  for (const [point, kg] of jointMass) {
+    point.invMass = point.pinned ? 0 : (kg > 0 ? 1 / kg : 1);
+  }
+
+  // Staged sandbox props become loose balls/crates in the world. They
+  // are copied, never shared: the sim may fling them around without
+  // rewriting the staged session underneath.
+  const props = (session && Array.isArray(session.sandboxProps))
+    ? session.sandboxProps
+    : [];
+  for (const prop of props) {
+    world.balls.push({
+      ...prop,
+      px: prop.px ?? prop.x,
+      py: prop.py ?? prop.y,
     });
   }
-  // Point parts (wheel, rocket, balloon, anchor): one click places.
-  return appendPlacement(session, part, {
-    x,
-    y,
-    angle: session.angle,
-    length: part.length || 0,
-  });
-}
 
-export function deletePlaced(session, uid) {
-  session.lastBuildError = '';
-
-  const idx = session.placed.findIndex((p) => p.uid === uid);
-  if (idx < 0) return false;
-
-  // Removing a joint provider can change how later placements weld
-  // (a beam that welded to a wheel may now weld to an anchor and
-  // duplicate another beam), so validate the remaining list before
-  // committing — atomically, without touching the undo stack.
-  const next = session.placed.filter((p) => p.uid !== uid);
-  const problem = compiledBuildProblem(session, next);
-
-  if (problem) {
-    session.lastBuildError =
-      `Cannot remove that part: ${problem}`;
-    return false;
-  }
-
-  recordUndo(session);
-  session.placed = next;
-
-  if (session.selectedUid === uid) {
-    session.selectedUid = null;
-  }
-
-  syncLoaners(session);
-  return true;
-}
-
-export function copySelection(session, uid) {
-  const src = session.placed.find((p) => p.uid === uid);
-  if (!src) return false;
-  const part = partById(src.partId);
-  if (!part) return false;
-  // Translate BOTH endpoints (v1.1 moved only x, stretching the copy
-  // into a different beam) and route through appendPlacement, so a copy
-  // that cannot be afforded — or that duplicates an existing beam — is
-  // refused instead of being charged after passing the check.
-  const candidate = {
-    ...src,
-    x: src.x + 32,
-    y: src.y,
-  };
-  if (src.x2 !== undefined) {
-    candidate.x2 = src.x2 + 32;
-    candidate.y2 = src.y2;
-  }
-  return appendPlacement(session, part, candidate).ok;
-}
-
-export function mirrorSelection(session) {
-  if (session.placed.length === 0) return false;
-  let minX = Infinity;
-  let maxX = -Infinity;
-  for (const p of session.placed) {
-    minX = Math.min(minX, p.x, p.x2 ?? p.x);
-    maxX = Math.max(maxX, p.x, p.x2 ?? p.x);
-  }
-  const mid = (minX + maxX) / 2;
-  const mirrored = session.placed.map((p) => {
-    const flipped = { ...p, x: 2 * mid - p.x, angle: Math.PI - p.angle };
-    if (p.x2 !== undefined) flipped.x2 = 2 * mid - p.x2;
-    return flipped;
-  });
-  // A mirrored anchor must still sit on a foundation — mirroring a
-  // cliff-side anchor across the yard can drop it into a gap.
-  const grounds = groundsForSession(session);
-  if (mirrored.some((p) =>
-    partById(p.partId)?.kind === 'anchor' &&
-    !groundUnder(grounds, p.x, p.y)
-  )) return false;
-  // Mirroring can weld beams onto the same joints too — validate the
-  // whole mirrored layout before committing it.
-  const problem = compiledBuildProblem(session, mirrored);
-  if (problem) return false;
-  recordUndo(session);
-  session.placed = mirrored;
-  syncLoaners(session);
-  return true;
-}
-
-// The placed part nearest the mouse (within 20 px of the part — the
-// beam SEGMENT for beams, the point for point parts), or null. Delete /
-// Copy act on the part under the mouse when nothing is explicitly
-// selected — selectedUid is only ever set to null, so without the hover
-// target these keys could never work (v1 bug). v1.1 measures to the
-// segment, not just the endpoints: hovering the middle of a 96 px beam
-// is 48 px from either end, so an endpoint-only test never selected it.
-export function partUnderMouse(session, x, y) {
-  // Attachments first, in reverse placement order, then beams: a wheel
-  // sitting on a beam endpoint is exactly as close as the beam (distance
-  // 0), and the old single-pass loop kept the earlier placement, so the
-  // wheel could never be selected. Balloons are tested against their
-  // visible envelope (centre y-62, rx 20, ry 24) and string, not the
-  // attachment point — hovering the red envelope used to miss entirely.
-  const tmp = { x: 0, y: 0 };
-  for (let i = session.placed.length - 1; i >= 0; i--) {
-    const placed = session.placed[i];
-    if (placed.x2 !== undefined) continue; // beams in the second pass
-    const part = partById(placed.partId);
-    if (!part) continue;
-    if (part.kind === 'balloon') {
-      const envelope = Math.hypot((x - placed.x) / 20, (y - (placed.y - 62)) / 24);
-      const stringDist = closestOnSegment(
-        x, y, placed.x, placed.y, placed.x, placed.y - 44, tmp,
-      );
-      if (envelope <= 1.2 || stringDist <= 7) return placed;
-    } else if (part.kind === 'wheel') {
-      const d = Math.hypot(x - placed.x, y - placed.y);
-      if (d <= (part.radius || 22) + 5) return placed;
-    } else if (part.kind === 'rocket') {
-      // Rocket body: a 44 x 20 box along its angle.
-      const a = placed.angle || 0;
-      const dx = x - placed.x;
-      const dy = y - placed.y;
-      const along = dx * Math.cos(a) + dy * Math.sin(a);
-      const across = -dx * Math.sin(a) + dy * Math.cos(a);
-      if (along >= -18 && along <= 26 && Math.abs(across) <= 10) return placed;
-    } else {
-      // Anchor (and any other point part): a small box around the point.
-      if (Math.abs(x - placed.x) <= 15 && Math.abs(y - placed.y) <= 12) {
-        return placed;
-      }
-    }
-  }
-  let best = null;
-  let bestDist = 20;
-  for (let i = session.placed.length - 1; i >= 0; i--) {
-    const p = session.placed[i];
-    if (p.x2 === undefined) continue;
-    const d = closestOnSegment(x, y, p.x, p.y, p.x2, p.y2, tmp);
-    if (d < bestDist) {
-      bestDist = d;
-      best = p;
-    }
-  }
-  return best;
-}
-
-// Compile the placed list into a fresh physics world. Welding merges
-// endpoints within WELD_RADIUS. `context` carries grounds/wind/wrecker.
-export function compileBuild(session, context, seed) {
-  const world = createWorld(session.simSeed ?? seed);
-  world.grounds = context.grounds || [];
-  world.windTarget = context.windTarget || 0;
-  world.timeScale = 1;
-  // A point's mass is the SUM of everything welded to it: each beam
-  // contributes half its mass to each endpoint, a point part contributes
-  // its full mass, and its collision radius is the largest of its parts.
-  // v1.1 kept the FIRST part's invMass and ignored the rest, so a joint's
-  // mass (and a wheel's rolling radius) depended on placement order.
-  // makePoint does not track mass, so pointAt owns it here.
-  const massOf = (p) => p.mass ?? (p.invMass > 0 ? 1 / p.invMass : 0);
-  const pointAt = (x, y, mass, radius, pinned = false) => {
-    const near = weldTarget(world, x, y);
-    if (near) {
-      near.mass = massOf(near) + mass;
-      near.radius = Math.max(near.radius, radius);
-
-      // Welding more mass onto a foundation must never unpin it.
-      // (v1.2 bug: a beam welded onto a pinned anchor joint gave the
-      // joint a positive invMass while pinned stayed true, so the
-      // "foundation" drifted. The pinned flag wins over the caller.)
-      if (pinned) near.pinned = true;
-      near.invMass = near.pinned
-        ? 0
-        : 1 / Math.max(near.mass, 0.001);
-
-      return near;
-    }
-    const p = addPoint(world, x, y, pinned ? 0 : 1 / Math.max(mass, 0.001), radius);
-    if (!p) throw new Error('Physics point capacity exceeded.');
-    p.mass = mass;
-    return p;
-  };
-  for (const placed of session.placed) {
-    const part = partById(placed.partId);
-    if (!part) throw new Error('Unknown part: ' + placed.partId);
-    if (part.kind === 'anchor') {
-      // An anchor pins a joint ONLY on a real foundation. A midair
-      // anchor was a sky hook (the reference bridge pinned two joints
-      // over the pit, v1.1) — placePart rejects those, and this is the
-      // safety net for blueprints and loaded builds.
-      if (!groundUnder(world.grounds, placed.x, placed.y)) {
-        throw new Error('Anchor is outside a permitted foundation.');
-      }
-      pointAt(placed.x, placed.y, 0, 5, true);
-      continue;
-    }
-    if (part.kind === 'beam') {
-      const x2 = placed.x2 ?? placed.x + Math.cos(placed.angle) * placed.length;
-      const y2 = placed.y2 ?? placed.y + Math.sin(placed.angle) * placed.length;
-      // Each endpoint carries half the beam's mass.
-      const a = pointAt(placed.x, placed.y, part.mass / 2, 4);
-      const b = pointAt(x2, y2, part.mass / 2, 4);
-      if (a === b) {
-        throw new Error(
-          'Both beam ends weld to the same joint. Move an end further away.',
-        );
-      }
-
-      const duplicate = world.beams.some((existing) =>
-        (existing.a === a && existing.b === b) ||
-        (existing.a === b && existing.b === a)
-      );
-
-      if (duplicate) {
-        throw new Error(
-          'A beam already occupies those welded joints. Replace it to upgrade it.',
-        );
-      }
-
-      const beam = addBeam(
-        world,
-        a,
-        b,
-        beamKindForPart(part),
-        part.breakStrain,
-      );
-      if (!beam) throw new Error('Physics beam capacity exceeded.');
-      beam.partId = part.id;
-      beam.material = part.material;
-      if (part.id === 'servo-piston') {
-        // A servo holds the length it was placed at — fixed rest, no
-        // oscillation (stepWorld only breathes kind 'piston').
-        beam.pistonMin = placed.length || part.length;
-        beam.pistonMax = placed.length || part.length;
-      }
-      continue;
-    }
-    // Wheel / rocket / balloon: find an existing joint near the click
-    // FIRST (before creating a fresh point), then attach the part to
-    // that joint and drop the fresh point. A wheel placed on a joint
-    // must move WITH the structure — v1 created a disconnected point
-    // for it, so wheels/rockets/balloons detached and fell on their own.
-    // The part's mass joins the joint's mass (see pointAt).
-    const near = weldTarget(world, placed.x, placed.y);
-    const res = instantiatePart(world, part, placed.x, placed.y, placed.angle, addPoint, addBeam);
-    if (res && res.points.length > 0) {
-      const fresh = res.points[0];
-      if (near) {
-        for (const w of res.wheels) w.point = near;
-        for (const r of res.rockets) r.point = near;
-        for (const b of res.balloons) b.point = near;
-        near.mass = massOf(near) + part.mass;
-        near.radius = Math.max(near.radius, part.radius || 5);
-        near.invMass = near.pinned ? 0 : 1 / Math.max(near.mass, 0.001);
-        removePoint(world, fresh);
-      } else {
-        fresh.mass = part.mass;
-      }
-    }
-  }
-  // Sandbox props staged during building survive the recompile (they
-  // are the sandbox's test balls/crates, not part of the build).
-  if (!session.trial) {
-    world.balls = (session.sandboxProps || []).map((prop) => ({ ...prop }));
-  }
   return world;
 }
 
-// Serialize the build for a blueprint (reference recipes for shots).
-// Persist construction parts and staged loose props together.
-// Placement-only arrays from earlier versions remain loadable.
-const BUILD_LAYOUT_SCHEMA = 'scrapforge-build/2';
+// Trial-compile a candidate blueprint against this session's ground.
+// Returns the compiled world on success; throws the same errors
+// compileBuild throws, so the caller can refuse the edit.
+function probeCompile(session, placed, props) {
+  const probe = {
+    trial: (session && session.trial) || null,
+    save: (session && session.save) || null,
+    placed,
+    sandboxProps: props || [],
+    simSeed: (session && session.simSeed) ?? null,
+  };
+  return compileBuild(
+    probe,
+    { grounds: sessionGrounds(session), windTarget: 0 },
+    1,
+  );
+}
 
-export function serializeBuild(session) {
-  return JSON.stringify({
-    schema: BUILD_LAYOUT_SCHEMA,
-    placed: session.placed,
-    sandboxProps: session.trial
-      ? []
-      : (session.sandboxProps || []),
+// Is the whole part inside the yard? Beams need both ends inside;
+// point parts need their single position inside.
+function fitsInWorld(candidate) {
+  const inside = (x, y) =>
+    x >= 0 && x <= CANVAS_WIDTH && y >= 0 && y <= CANVAS_HEIGHT;
+  if (!inside(candidate.x, candidate.y)) return false;
+  if (typeof candidate.x2 === 'number') {
+    if (!inside(candidate.x2, candidate.y2)) return false;
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Placing parts
+// ---------------------------------------------------------------------------
+
+// The shared commit path for a finished placement (a completed beam
+// or a point part) and for copies: ownership / loaner, part cap,
+// allowance, bounds, foundation, then a trial compile. Anything that
+// fails returns { ok: false, reason } with the blueprint, the undo
+// stack and the uid counter untouched; only a fully valid placement
+// records history and takes a uid.
+function appendPlacement(session, candidate) {
+  const part = partById(candidate.partId);
+  if (!part) {
+    return { ok: false, reason: `Unknown part ${candidate.partId}.` };
+  }
+  if (!fitsInWorld(candidate)) {
+    return { ok: false, reason: 'The whole part must fit inside the yard.' };
+  }
+  const free = (session.loanerRemaining[part.id] || 0) > 0;
+  if (!free && !ownsPart(session, part.id)) {
+    return {
+      ok: false,
+      reason: `${part.name} is not researched and no loaner remains.`,
+    };
+  }
+  if ((session.placed || []).length >= session.partsCap) {
+    return { ok: false, reason: 'Part limit reached for this trial.' };
+  }
+  const price = free ? 0 : (part.build || 0);
+  if (buildCost(session) + price > session.allowance) {
+    return { ok: false, reason: 'Not enough build bolts left.' };
+  }
+  if (
+    part.kind === 'anchor' &&
+    !onFoundation(sessionGrounds(session), candidate.x, candidate.y)
+  ) {
+    return {
+      ok: false,
+      reason: 'Anchors need a foundation — place on a ground segment.',
+    };
+  }
+  candidate.loaner = free;
+  const next = [...(session.placed || []), candidate];
+  try {
+    probeCompile(session, next, session.sandboxProps || []);
+  } catch (err) {
+    return {
+      ok: false,
+      reason: err && err.message
+        ? err.message
+        : 'That placement does not fit.',
+    };
+  }
+  pushHistory(session);
+  session.placed = next;
+  session.nextUid = Math.max(session.nextUid, candidate.uid + 1);
+  session.lastBuildError = null;
+  syncLoaners(session);
+  return { ok: true };
+}
+
+// Place a part at (x, y), snapped to the grid. Beams take two clicks:
+// the first arms the pending end and returns ok (the beam is not
+// placed yet, and no history or uid is spent); the second completes
+// it. Point parts place immediately. The pending click is never
+// refused for ownership — the completing click is where the part is
+// paid for and validated.
+export function placePart(session, part, x, y) {
+  if (!part) return { ok: false, reason: 'No part selected.' };
+  // Snap horizontally to the 16 px grid, but never vertically: the
+  // ground line (y = 600) sits half a grid cell off the 16 px
+  // lattice, and rounding it would lift every anchor foot off its
+  // foundation (600 rounds to 608) so beams could no longer weld to
+  // the pinned joints. The yard's vertical positions stay exact.
+  const sx = Math.round(x / GRID) * GRID;
+  const sy = y;
+  if (sx < 0 || sx > CANVAS_WIDTH || sy < 0 || sy > CANVAS_HEIGHT) {
+    return { ok: false, reason: 'Place the part inside the yard.' };
+  }
+
+  if (part.kind === 'beam') {
+    const pending = session.pending;
+    if (!pending || pending.partId !== part.id) {
+      session.pending = { x: sx, y: sy, partId: part.id };
+      return { ok: true, reason: 'First end set — click the other end.' };
+    }
+    const candidate = {
+      uid: session.nextUid,
+      partId: part.id,
+      x: pending.x,
+      y: pending.y,
+      x2: sx,
+      y2: sy,
+      angle: Math.atan2(sy - pending.y, sx - pending.x),
+      length: Math.hypot(sx - pending.x, sy - pending.y),
+    };
+    const result = appendPlacement(session, candidate);
+    // A refused second end leaves the first end armed, so the player
+    // can try a different spot without re-clicking the start.
+    if (result.ok) session.pending = null;
+    return result;
+  }
+
+  // A point part abandons any armed beam end.
+  session.pending = null;
+  return appendPlacement(session, {
+    uid: session.nextUid,
+    partId: part.id,
+    x: sx,
+    y: sy,
+    angle: session.angle || 0,
+    length: 0,
   });
 }
 
-export function loadBuild(session, json) {
+// ---------------------------------------------------------------------------
+// Deleting, copying, mirroring
+// ---------------------------------------------------------------------------
+
+// Remove a placed part by uid. The removal is validated atomically:
+// if the remaining blueprint no longer compiles (removing a point
+// can re-weld its neighbours into a duplicate beam), the part stays
+// put, the history is untouched, and the refusal is reported through
+// session.lastBuildError for the UI to show.
+export function deletePlaced(session, uid) {
+  const list = session.placed || [];
+  if (!list.some((p) => p.uid === uid)) {
+    session.lastBuildError = 'No such part.';
+    return false;
+  }
+  const next = list.filter((p) => p.uid !== uid);
   try {
-    const data = JSON.parse(json);
-    const legacy = Array.isArray(data);
+    probeCompile(session, next, session.sandboxProps || []);
+  } catch (err) {
+    session.lastBuildError = err && err.message
+      ? err.message
+      : 'That part cannot be removed.';
+    return false;
+  }
+  pushHistory(session);
+  session.placed = next;
+  if (session.selectedUid === uid) session.selectedUid = null;
+  session.lastBuildError = null;
+  syncLoaners(session);
+  return true;
+}
 
-    if (
-      !legacy &&
-      (
-        !data ||
-        typeof data !== 'object' ||
-        data.schema !== BUILD_LAYOUT_SCHEMA ||
-        !Array.isArray(data.placed) ||
-        !Array.isArray(data.sandboxProps)
-      )
-    ) {
-      return false;
-    }
+// Copy a placed part one nudge to the right. The copy goes through
+// the same commit path as a fresh placement, so a loaner is only free
+// while one remains and a paid copy is charged; a copy whose far end
+// would leave the yard is refused with nothing changed at all.
+export function copySelection(session, uid) {
+  const source = (session.placed || []).find((p) => p.uid === uid);
+  if (!source) return false;
+  const copy = JSON.parse(JSON.stringify(source));
+  copy.uid = session.nextUid;
+  copy.x = source.x + COPY_SHIFT_X;
+  if (typeof source.x2 === 'number') {
+    copy.x2 = source.x2 + COPY_SHIFT_X;
+    copy.angle = Math.atan2(copy.y2 - copy.y, copy.x2 - copy.x);
+    copy.length = Math.hypot(copy.x2 - copy.x, copy.y2 - copy.y);
+  } else if (typeof source.angle === 'number') {
+    copy.angle = source.angle;
+  }
+  delete copy.loaner;
+  return appendPlacement(session, copy).ok;
+}
 
-    const source = legacy ? data : data.placed;
-    const props = legacy ? [] : data.sandboxProps;
+// Mirror one part across the yard's vertical centreline (x = 640).
+// With no uid it mirrors the selected part, or the most recently
+// placed one when nothing is selected — that is how the keyboard
+// calls it. A mirror that would not compile (a duplicate weld, an
+// anchor off its foundation) is refused with nothing changed.
+export function mirrorSelection(session, uid) {
+  const list = session.placed || [];
+  let target = null;
+  if (uid !== undefined && uid !== null) {
+    target = list.find((p) => p.uid === uid) || null;
+  } else if (
+    session.selectedUid !== undefined &&
+    session.selectedUid !== null
+  ) {
+    target = list.find((p) => p.uid === session.selectedUid) || null;
+  } else {
+    target = list.length ? list[list.length - 1] : null;
+  }
+  if (!target) return false;
 
-    if (
-      source.length > session.partsCap ||
-      props.length > SANDBOX_PROP_CAP ||
-      (session.trial && props.length > 0)
-    ) {
-      return false;
-    }
-
-    // All validation and provisional history stay inside this probe.
-    // A rejected layout leaves the active session untouched.
-    const probe = {
-      ...session,
-      placed: [],
-      sandboxProps: [],
-      undoStack: [],
-      redoStack: [],
-      nextUid: 1,
-      selectedUid: null,
-      pending: null,
-    };
-
-    for (const item of source) {
-      if (!item || typeof item !== 'object') return false;
-
-      const part = partById(item.partId);
-      if (!part) return false;
-
-      if (
-        !Number.isFinite(item.x) ||
-        !Number.isFinite(item.y) ||
-        !Number.isFinite(item.angle)
-      ) {
-        return false;
-      }
-
-      const candidate = {
-        x: item.x,
-        y: item.y,
-        angle: item.angle,
-        length: 0,
-      };
-
-      if (part.kind === 'beam') {
-        if (
-          !Number.isFinite(item.x2) ||
-          !Number.isFinite(item.y2)
-        ) {
-          return false;
-        }
-
-        candidate.x2 = item.x2;
-        candidate.y2 = item.y2;
-        candidate.length = Math.hypot(
-          item.x2 - item.x,
-          item.y2 - item.y,
-        );
-
-        if (
-          candidate.length < GRID ||
-          candidate.length > part.length * 1.6
-        ) {
-          return false;
-        }
-
-        candidate.angle = Math.atan2(
-          item.y2 - item.y,
-          item.x2 - item.x,
-        );
-      }
-
-      if (!appendPlacement(probe, part, candidate).ok) {
-        return false;
-      }
-    }
-
-    // Reuse the existing bounds, finite-value and prop-cap checks.
-    for (const prop of props) {
-      if (!stageSandboxProp(probe, prop).ok) {
-        return false;
-      }
-    }
-
-    recordUndo(session);
-    session.placed = probe.placed;
-    session.sandboxProps = probe.sandboxProps;
-    session.nextUid = Math.max(
-      session.nextUid,
-      probe.nextUid,
+  const mirrored = JSON.parse(JSON.stringify(target));
+  mirrored.x = CANVAS_WIDTH - target.x;
+  if (typeof target.x2 === 'number') {
+    mirrored.x2 = CANVAS_WIDTH - target.x2;
+    mirrored.angle = Math.atan2(
+      mirrored.y2 - mirrored.y,
+      mirrored.x2 - mirrored.x,
     );
-    session.pending = null;
-    session.selectedUid = null;
-    session.lastBuildError = '';
-    syncLoaners(session);
+  } else if (typeof target.angle === 'number') {
+    mirrored.angle = Math.PI - target.angle;
+  }
 
-    return true;
+  const next = list.map((p) => (p.uid === target.uid ? mirrored : p));
+  try {
+    probeCompile(session, next, session.sandboxProps || []);
   } catch {
     return false;
   }
+  pushHistory(session);
+  session.placed = next;
+  syncLoaners(session);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Picking (the part under the mouse)
+// ---------------------------------------------------------------------------
+
+// Does (x, y) hit a point part? Each kind is tested against the shape
+// the player actually sees: a wheel by its circle, a rocket by the
+// 44x20 box along its angle, a balloon by its envelope ellipse (or the
+// string hanging below it), an anchor by its small foot box.
+function hitsPointPart(part, entry, x, y) {
+  const dx = x - entry.x;
+  const dy = y - entry.y;
+  if (part.kind === 'wheel') {
+    return Math.hypot(dx, dy) <= (part.radius || 0) + 5;
+  }
+  if (part.kind === 'rocket') {
+    const a = entry.angle || 0;
+    const along = dx * Math.cos(a) + dy * Math.sin(a);
+    const across = -dx * Math.sin(a) + dy * Math.cos(a);
+    return Math.abs(along) <= 22 && Math.abs(across) <= 10;
+  }
+  if (part.kind === 'balloon') {
+    // Envelope: an ellipse centred 62 px above the attachment.
+    const ex = dx;
+    const ey = dy + 62;
+    if ((ex / 20) ** 2 + (ey / 24) ** 2 <= 1) return true;
+    // String: the vertical line from the attachment to the envelope.
+    const near = { x: 0, y: 0 };
+    return closestOnSegment(
+      x, y, entry.x, entry.y, entry.x, entry.y - 62, near,
+    ) <= STRING_GRAB_PX;
+  }
+  if (part.kind === 'anchor') {
+    return Math.abs(dx) <= 15 && Math.abs(dy) <= 12;
+  }
+  return Math.hypot(dx, dy) <= 10;
+}
+
+// The placed part under (x, y), or null. Two passes, newest first:
+// point parts first, so a wheel sitting exactly on a beam endpoint
+// wins the tie at distance zero; then beams, measured to the segment
+// itself (a long beam's midpoint is far from both ends but still
+// grabbable). Within the beam pass the nearest segment wins.
+export function partUnderMouse(session, x, y) {
+  const list = session.placed || [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    const entry = list[i];
+    const part = partById(entry.partId);
+    if (!part || part.kind === 'beam') continue;
+    if (hitsPointPart(part, entry, x, y)) return entry;
+  }
+  let best = null;
+  let bestDist = Infinity;
+  const near = { x: 0, y: 0 };
+  for (let i = list.length - 1; i >= 0; i--) {
+    const entry = list[i];
+    const part = partById(entry.partId);
+    if (!part || part.kind !== 'beam') continue;
+    if (typeof entry.x2 !== 'number') continue;
+    const d = closestOnSegment(
+      x, y, entry.x, entry.y, entry.x2, entry.y2, near,
+    );
+    if (d < bestDist) {
+      bestDist = d;
+      best = entry;
+    }
+  }
+  return bestDist <= BEAM_GRAB_PX ? best : null;
+}
+
+// ---------------------------------------------------------------------------
+// Layout persistence (serialize / load)
+// ---------------------------------------------------------------------------
+
+export function serializeBuild(session) {
+  return JSON.stringify({
+    schema: LAYOUT_SCHEMA,
+    placed: session.placed || [],
+    sandboxProps: session.sandboxProps || [],
+  });
+}
+
+// Normalize one staged prop the way stageSandboxProp does, or null
+// when it is not a storable prop at all.
+function normalizeProp(prop) {
+  if (
+    !prop ||
+    !Number.isFinite(prop.x) ||
+    !Number.isFinite(prop.y) ||
+    prop.x < 0 || prop.x > CANVAS_WIDTH ||
+    prop.y < 0 || prop.y > CANVAS_HEIGHT
+  ) return null;
+  if (prop.r !== undefined && (!Number.isFinite(prop.r) || prop.r <= 0)) {
+    return null;
+  }
+  const staged = {
+    x: prop.x,
+    y: prop.y,
+    px: Number.isFinite(prop.px) ? prop.px : prop.x,
+    py: Number.isFinite(prop.py) ? prop.py : prop.y,
+    r: Number.isFinite(prop.r) && prop.r > 0 ? prop.r : 18,
+    color: prop.color || (prop.isCrate ? '#B07A45' : '#238F89'),
+    isCrate: !!prop.isCrate,
+  };
+  if (Number.isFinite(prop.massKg)) staged.massKg = prop.massKg;
+  return staged;
+}
+
+// Load a layout into the session, replacing its blueprint and props.
+// The whole load is atomic: the JSON is parsed, the schema checked,
+// every placement validated (known part, in-bounds geometry, owned
+// or loaner, within allowance and part cap) and the result
+// trial-compiled in a probe first. Any failure returns false and the
+// session is left exactly as it was. Legacy placement-only arrays
+// load as a layout with no props; trial sessions refuse props.
+export function loadBuild(session, json) {
+  let data;
+  try {
+    data = JSON.parse(json);
+  } catch {
+    return false;
+  }
+  let rawPlaced;
+  let rawProps;
+  if (Array.isArray(data)) {
+    rawPlaced = data;
+    rawProps = [];
+  } else if (data && typeof data === 'object') {
+    if (data.schema !== LAYOUT_SCHEMA) return false;
+    if (!Array.isArray(data.placed)) return false;
+    rawPlaced = data.placed;
+    if (data.sandboxProps === undefined) rawProps = [];
+    else if (Array.isArray(data.sandboxProps)) rawProps = data.sandboxProps;
+    else return false;
+  } else {
+    return false;
+  }
+
+  if (session.trial && rawProps.length > 0) return false;
+  if (rawProps.length > SANDBOX_PROP_CAP) return false;
+  const props = [];
+  for (const raw of rawProps) {
+    const staged = normalizeProp(raw);
+    if (!staged) return false;
+    props.push(staged);
+  }
+
+  // Loaner flags are re-derived from the trial grant in placement
+  // order, exactly as a live session would have marked them: the
+  // first N placements of a granted kind are free, the rest are paid.
+  // That also keeps the cost check honest for saved layouts.
+  const grants = {};
+  for (const id of (session.trial && session.trial.loaners) || []) {
+    grants[id] = (grants[id] || 0) + 1;
+  }
+  const owned = new Set(
+    (session.save && session.save.owned) || [],
+  );
+  const placed = [];
+  const seenUids = new Set();
+  let maxUid = 0;
+  for (const raw of rawPlaced) {
+    if (!raw || typeof raw.partId !== 'string') return false;
+    const part = partById(raw.partId);
+    if (!part) return false;
+    if (
+      !Number.isFinite(raw.x) || !Number.isFinite(raw.y) ||
+      raw.x < 0 || raw.x > CANVAS_WIDTH ||
+      raw.y < 0 || raw.y > CANVAS_HEIGHT
+    ) return false;
+    const entry = { ...raw };
+    if (part.kind === 'beam') {
+      if (
+        !Number.isFinite(raw.x2) || !Number.isFinite(raw.y2) ||
+        raw.x2 < 0 || raw.x2 > CANVAS_WIDTH ||
+        raw.y2 < 0 || raw.y2 > CANVAS_HEIGHT
+      ) return false;
+      entry.angle = Number.isFinite(raw.angle)
+        ? raw.angle
+        : Math.atan2(raw.y2 - raw.y, raw.x2 - raw.x);
+      entry.length = Number.isFinite(raw.length)
+        ? raw.length
+        : Math.hypot(raw.x2 - raw.x, raw.y2 - raw.y);
+    } else {
+      entry.angle = Number.isFinite(raw.angle) ? raw.angle : 0;
+      entry.length = 0;
+      delete entry.x2;
+      delete entry.y2;
+    }
+    const free = (grants[raw.partId] || 0) > 0;
+    if (!free && !owned.has(raw.partId)) return false;
+    entry.loaner = free;
+    if (free) grants[raw.partId] -= 1;
+    if (Number.isInteger(raw.uid) && raw.uid > 0 && !seenUids.has(raw.uid)) {
+      seenUids.add(raw.uid);
+      entry.uid = raw.uid;
+      maxUid = Math.max(maxUid, raw.uid);
+    } else {
+      entry.uid = null;
+    }
+    placed.push(entry);
+  }
+  if (placed.length > session.partsCap) return false;
+
+  let cost = 0;
+  for (const entry of placed) {
+    if (entry.loaner) continue;
+    const part = partById(entry.partId);
+    cost += part ? part.build || 0 : 0;
+  }
+  if (cost > session.allowance) return false;
+
+  try {
+    probeCompile(session, placed, props);
+  } catch {
+    return false;
+  }
+
+  // Commit: hand out uids to entries that arrived without one.
+  let next = maxUid + 1;
+  for (const entry of placed) {
+    if (entry.uid === null) {
+      entry.uid = next;
+      next += 1;
+    }
+  }
+  session.placed = placed;
+  session.sandboxProps = props;
+  session.nextUid = next;
+  session.pending = null;
+  session.lastBuildError = null;
+  syncLoaners(session);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Sandbox props
+// ---------------------------------------------------------------------------
+
+// Stage one loose ball or crate in the sandbox. Bounds and the cap
+// are checked first; a rejected prop changes neither the props nor
+// the history. A staged prop is undoable like any other edit.
+export function stageSandboxProp(session, prop) {
+  const staged = normalizeProp(prop);
+  if (!staged) {
+    return { ok: false, reason: 'Prop is outside the yard.' };
+  }
+  if ((session.sandboxProps || []).length >= SANDBOX_PROP_CAP) {
+    return {
+      ok: false,
+      reason: `Sandbox holds at most ${SANDBOX_PROP_CAP} props.`,
+    };
+  }
+  pushHistory(session);
+  session.sandboxProps = [...(session.sandboxProps || []), staged];
+  return { ok: true };
+}
+
+// Remove the prop under (x, y), newest staged first (reverse draw
+// order, so the topmost prop is the one grabbed). Balls are circles;
+// crates are picked by their visible square corners. Returns false
+// when nothing is there, with nothing changed.
+export function deleteSandboxPropAt(session, x, y) {
+  const props = session.sandboxProps || [];
+  for (let i = props.length - 1; i >= 0; i--) {
+    const prop = props[i];
+    const dx = x - prop.x;
+    const dy = y - prop.y;
+    const hit = prop.isCrate
+      ? Math.abs(dx) <= prop.r && Math.abs(dy) <= prop.r
+      : Math.hypot(dx, dy) <= prop.r;
+    if (!hit) continue;
+    pushHistory(session);
+    session.sandboxProps = props.filter((_, j) => j !== i);
+    return true;
+  }
+  return false;
 }

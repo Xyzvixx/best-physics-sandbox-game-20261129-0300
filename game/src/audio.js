@@ -1,148 +1,191 @@
 // SCRAPFORGE — audio.js
-// Every sound is synthesized live with WebAudio: no audio assets, no
-// network, nothing to download. The context is created lazily on the
-// first user gesture (browsers refuse audio before interaction) and each
-// effect is a short envelope over an oscillator or filtered noise burst.
-// The game layer only ever calls the named play* effects below.
-
-const MASTER_LEVEL = 0.22;
-const SILENCE_FLOOR = 0.001;
-const LOWEST_FREQ = 20;
-
-// One shared arpeggio for both fanfares; the master version replays it
-// an octave lower-ish as a tail chord. Keeping the notes in one place
-// keeps the two fanfares in tune with each other.
-const FANFARE_NOTES = [523, 659, 784, 1047];
-const FANFARE_STEP_MS = 110;
+// WebAudio sound effects, synthesized from scratch — no audio files, no
+// network. Every sound is a short oscillator or filtered-noise gesture
+// built on a lazily created AudioContext: creating the context is
+// deferred until the first user gesture (ensure()), because browsers
+// refuse audio before interaction, and every play call is a silent
+// no-op when there is no context (headless runs, muted play) instead of
+// throwing. Nothing here touches the simulation or the DOM beyond the
+// audio graph.
+//
+// The ten sounds boot.js uses:
+//   click, weld clink, beam snap, impact thud, stress creak, coin,
+//   alarm, medal fanfare — plus ensure() and setMuted().
 
 export function createSynthAudio() {
-  const synth = {
-    ctx: null,
-    master: null,
-    muted: false,
+  let ctx = null;
+  let muted = false;
+  let master = null;
 
-    // Lazily build (or resume) the audio context. Returns false when
-    // the browser offers no WebAudio at all — callers treat that as
-    // "silent", never as an error.
-    ensure() {
-      if (this.ctx) {
-        if (this.ctx.state === 'suspended') this.ctx.resume();
-        return true;
+  // Build (or resume) the context. Safe to call anywhere: in a browser
+  // without audio support, or in Node, it simply stays null and every
+  // play call below becomes a no-op.
+  function ensure() {
+    if (ctx) {
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
       }
-      try {
-        const AudioCtor = window.AudioContext || window.webkitAudioContext;
-        if (!AudioCtor) return false;
-        this.ctx = new AudioCtor();
-        this.master = this.ctx.createGain();
-        this.master.gain.value = this.muted ? 0 : MASTER_LEVEL;
-        this.master.connect(this.ctx.destination);
-        return true;
-      } catch {
-        return false;
+      return ctx;
+    }
+    try {
+      const AudioCtx = typeof window !== 'undefined'
+        ? (window.AudioContext || window.webkitAudioContext)
+        : null;
+      if (!AudioCtx) return null;
+      ctx = new AudioCtx();
+      master = ctx.createGain();
+      master.gain.value = 0.5;
+      master.connect(ctx.destination);
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
       }
-    },
+    } catch {
+      ctx = null;
+      master = null;
+    }
+    return ctx;
+  }
 
-    setMuted(muted) {
-      this.muted = muted;
-      if (this.master) this.master.gain.value = muted ? 0 : MASTER_LEVEL;
-    },
-
-    // A single oscillator blip with an exponential decay envelope.
-    // slideTo (optional) glides the pitch down/up across the note.
-    tone(freq, dur, type = 'sine', vol = 0.5, slideTo = null) {
-      if (!this.ensure()) return;
-      const startAt = this.ctx.currentTime;
-      const osc = this.ctx.createOscillator();
-      const envelope = this.ctx.createGain();
-      osc.type = type;
-      osc.frequency.setValueAtTime(freq, startAt);
-      if (slideTo !== null) {
-        osc.frequency.exponentialRampToValueAtTime(
-          Math.max(LOWEST_FREQ, slideTo),
-          startAt + dur,
-        );
+  // One enveloped oscillator voice: a tone that starts at freq, slides
+  // to slideTo, and fades out over dur seconds. `delay` staggers notes
+  // in a little arpeggio without the caller juggling timers.
+  function tone(freq, slideTo, dur, type, volume, delay) {
+    if (!ctx || muted || !master) return;
+    try {
+      const t0 = ctx.currentTime + (delay || 0);
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = type || 'sine';
+      osc.frequency.setValueAtTime(freq, t0);
+      if (slideTo && slideTo !== freq) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(1, slideTo), t0 + dur);
       }
-      envelope.gain.setValueAtTime(vol, startAt);
-      envelope.gain.exponentialRampToValueAtTime(SILENCE_FLOOR, startAt + dur);
-      osc.connect(envelope);
-      envelope.connect(this.master);
-      osc.start(startAt);
-      osc.stop(startAt + dur + 0.02);
-    },
+      gain.gain.setValueAtTime(0, t0);
+      gain.gain.linearRampToValueAtTime(volume, t0 + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      osc.connect(gain);
+      gain.connect(master);
+      osc.start(t0);
+      osc.stop(t0 + dur + 0.05);
+    } catch {
+      // A torn-down context must never break the game loop.
+    }
+  }
 
-    // A decaying burst of white noise through a lowpass filter — the
-    // raw material for snaps, thuds and impacts.
-    noise(dur, vol = 0.4, freq = 800) {
-      if (!this.ensure()) return;
-      const startAt = this.ctx.currentTime;
-      const frameCount = Math.max(1, Math.floor(this.ctx.sampleRate * dur));
-      const buffer = this.ctx.createBuffer(1, frameCount, this.ctx.sampleRate);
-      const samples = buffer.getChannelData(0);
-      for (let i = 0; i < frameCount; i++) {
-        samples[i] = (Math.random() * 2 - 1) * (1 - i / frameCount);
+  // A burst of filtered noise: the crack of a snapping beam and the
+  // body of a thud both start here. The buffer is filled fresh per
+  // call, so no two bursts sound identical.
+  function noiseBurst(dur, cutoff, volume, delay) {
+    if (!ctx || muted || !master) return;
+    try {
+      const t0 = ctx.currentTime + (delay || 0);
+      const len = Math.max(1, Math.floor(ctx.sampleRate * dur));
+      const buffer = ctx.createBuffer(1, len, ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < len; i++) {
+        data[i] = (Math.random() * 2 - 1) * (1 - i / len);
       }
-      const source = this.ctx.createBufferSource();
-      source.buffer = buffer;
-      const filter = this.ctx.createBiquadFilter();
+      const src = ctx.createBufferSource();
+      src.buffer = buffer;
+      const filter = ctx.createBiquadFilter();
       filter.type = 'lowpass';
-      filter.frequency.value = freq;
-      const envelope = this.ctx.createGain();
-      envelope.gain.setValueAtTime(vol, startAt);
-      envelope.gain.exponentialRampToValueAtTime(SILENCE_FLOOR, startAt + dur);
-      source.connect(filter);
-      filter.connect(envelope);
-      envelope.connect(this.master);
-      source.start(startAt);
+      filter.frequency.value = cutoff;
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(volume, t0);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      src.connect(filter);
+      filter.connect(gain);
+      gain.connect(master);
+      src.start(t0);
+    } catch {
+      // As above: audio failure is never a game failure.
+    }
+  }
+
+  function play(method) {
+    ensure();
+    if (!ctx || muted) return;
+    method();
+  }
+
+  return {
+    ensure,
+
+    setMuted(value) {
+      muted = !!value;
     },
 
-    // -- Named effects: the only calls the game layer makes. ----------
-
-    playWeldClink() {
-      this.tone(1180, 0.07, 'triangle', 0.5);
-      this.tone(1760, 0.05, 'square', 0.18, 1400);
+    isMuted() {
+      return muted;
     },
 
-    playBeamSnap() {
-      this.noise(0.12, 0.5, 2400);
-      this.tone(220, 0.1, 'sawtooth', 0.3, 70);
+    // Master output level, 0..1. Clamped so a bad caller cannot blow
+    // the gain out; stored on the gain node when one exists.
+    setVolume(value) {
+      const v = Math.min(1, Math.max(0, Number(value) || 0));
+      if (master) master.gain.value = v * 0.5;
+      return v;
     },
 
-    playImpactThud() {
-      this.tone(90, 0.16, 'sine', 0.6, 45);
-      this.noise(0.08, 0.25, 300);
-    },
-
+    // UI tick: a short bright square blip.
     playClick() {
-      this.tone(880, 0.04, 'square', 0.2);
+      play(() => tone(660, 520, 0.06, 'square', 0.12, 0));
     },
 
-    playCoin() {
-      this.tone(1320, 0.09, 'sine', 0.4);
-      this.tone(1760, 0.14, 'sine', 0.4);
-    },
-
-    playMedalFanfare() {
-      FANFARE_NOTES.forEach((note, i) => {
-        setTimeout(() => this.tone(note, 0.22, 'triangle', 0.45), i * FANFARE_STEP_MS);
+    // Weld clink: two high metallic pings a few ms apart.
+    playWeldClink() {
+      play(() => {
+        tone(1320, 1180, 0.09, 'sine', 0.2, 0);
+        tone(1760, 1560, 0.07, 'sine', 0.12, 0.03);
       });
     },
 
-    playMasterFanfare() {
-      this.playMedalFanfare();
-      setTimeout(() => {
-        for (const note of FANFARE_NOTES) {
-          this.tone(note, 0.5, 'triangle', 0.3);
-        }
-      }, 480);
+    // Beam snap: a noise crack over a fast downward saw sweep.
+    playBeamSnap() {
+      play(() => {
+        noiseBurst(0.12, 3200, 0.35, 0);
+        tone(320, 55, 0.16, 'sawtooth', 0.2, 0);
+      });
     },
 
+    // Impact thud: low sine drop plus a soft noise body.
+    playImpactThud() {
+      play(() => {
+        tone(95, 42, 0.22, 'sine', 0.4, 0);
+        noiseBurst(0.14, 500, 0.2, 0);
+      });
+    },
+
+    // Stress creak: a quiet, slow sawtooth groan that bends down.
     playStressCreak() {
-      this.tone(120, 0.12, 'sawtooth', 0.12, 90);
+      play(() => tone(150, 105, 0.4, 'sawtooth', 0.07, 0));
     },
 
+    // Coin: the classic two-note "cha-ching" rise.
+    playCoin() {
+      play(() => {
+        tone(880, 880, 0.09, 'sine', 0.2, 0);
+        tone(1318, 1318, 0.16, 'sine', 0.2, 0.09);
+      });
+    },
+
+    // Alarm: three descending square beeps for a refusal or a fail.
     playAlarm() {
-      this.tone(660, 0.18, 'square', 0.25, 440);
+      play(() => {
+        tone(440, 440, 0.11, 'square', 0.14, 0);
+        tone(349, 349, 0.11, 'square', 0.14, 0.13);
+        tone(262, 262, 0.18, 'square', 0.14, 0.26);
+      });
+    },
+
+    // Medal fanfare: a four-note brass-ish rise for gold.
+    playMedalFanfare() {
+      play(() => {
+        const notes = [523, 659, 784, 1047];
+        notes.forEach((freq, i) => {
+          tone(freq, freq, i === notes.length - 1 ? 0.5 : 0.16, 'triangle', 0.22, i * 0.11);
+        });
+      });
     },
   };
-  return synth;
 }

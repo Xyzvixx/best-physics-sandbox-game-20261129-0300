@@ -1,74 +1,86 @@
 // SCRAPFORGE — capture-frame.js
-// Turns the live 1280x800 game canvas into a submission JPEG inside the
-// 256 KiB cap, exactly as the flight entry did: copy the canvas onto a
-// fresh snapshot canvas first (so the capture never depends on the
-// game's own canvas staying put), then step the JPEG quality down until
-// the bytes fit. The game only calls this from the S key and the shot
-// flow; screenshots/ ships the staged captures, not live downloads.
+// Frame capture for the screenshot tooling: turn the game canvas into
+// a JPEG data URL that fits the entry's screenshot budget. The kit
+// caps each screenshot at 256 KiB; this module aims lower (245,760
+// bytes) and walks a quality ladder from 0.94 down to 0.42, returning
+// the first encoding that fits. Nothing in here is imported by the
+// game itself — the capture scripts call it with the live canvas —
+// so the module stays dependency-free and safe to import anywhere,
+// including Node (it only touches a canvas when asked to encode one).
+//
+// A data URL carries base64, so its byte size is estimated from its
+// length: every 4 base64 characters hold 3 bytes, minus padding.
 
-const CAPTURE_WIDTH = 1280;
-const CAPTURE_HEIGHT = 800;
-const JPEG_PREFIX = 'data:image/jpeg;base64,';
-const DEFAULT_CAP_BYTES = 262144;
-const FIRST_QUALITY = 88;
-const LAST_QUALITY = 4;
-const QUALITY_STEP = 4;
+export const MAX_FRAME_BYTES = 245760;
 
-export function captureCurrentCanvas(canvas) {
-  if (!canvas || canvas.width !== CAPTURE_WIDTH || canvas.height !== CAPTURE_HEIGHT) {
-    throw new Error('Capture requires a 1280x800 game canvas.');
-  }
-  const snapshot = document.createElement('canvas');
-  snapshot.width = CAPTURE_WIDTH;
-  snapshot.height = CAPTURE_HEIGHT;
-  const snapshotCtx = snapshot.getContext('2d');
-  if (!snapshotCtx) throw new Error('Could not create capture canvas.');
-  snapshotCtx.drawImage(canvas, 0, 0);
-  return snapshot;
+// The JPEG quality ladder, best first. The top step is near-lossless
+// for a flat-colour canvas; the bottom step is the floor the tooling
+// accepts before giving up and returning the smallest encoding anyway.
+export const JPEG_QUALITY_LADDER = [0.94, 0.88, 0.8, 0.72, 0.64, 0.56, 0.48, 0.42];
+
+export function dataUrlByteSize(dataUrl) {
+  if (typeof dataUrl !== 'string') return 0;
+  const comma = dataUrl.indexOf(',');
+  const body = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+  let padding = 0;
+  if (body.endsWith('==')) padding = 2;
+  else if (body.endsWith('=')) padding = 1;
+  return Math.max(0, Math.floor((body.length * 3) / 4) - padding);
 }
 
-// Byte size of a base64 JPEG data URL, accounting for the '=' padding
-// the encoder appends (each padding char removes one byte).
-function jpegBytes(dataUrl) {
-  if (!dataUrl.startsWith(JPEG_PREFIX)) {
-    throw new Error('This browser did not produce a JPEG.');
-  }
-  const base64 = dataUrl.slice(JPEG_PREFIX.length);
-  const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
-  return (base64.length * 3) / 4 - padding;
-}
-
-export function encodeSubmissionJpeg(canvas, maxBytes = DEFAULT_CAP_BYTES) {
-  if (!Number.isInteger(maxBytes) || maxBytes <= 0) {
-    throw new RangeError('Capture byte limit must be a positive integer.');
-  }
-  const snapshot = captureCurrentCanvas(canvas);
-  for (
-    let qualityPercent = FIRST_QUALITY;
-    qualityPercent >= LAST_QUALITY;
-    qualityPercent -= QUALITY_STEP
-  ) {
-    const quality = qualityPercent / 100;
-    const dataUrl = snapshot.toDataURL('image/jpeg', quality);
-    const bytes = jpegBytes(dataUrl);
-    if (bytes <= maxBytes) {
-      return { dataUrl, quality, bytes, approxBytes: bytes };
+function encodeWithToBlob(canvas, quality) {
+  return new Promise((resolve, reject) => {
+    try {
+      canvas.toBlob((blob) => {
+        if (!blob) {
+          reject(new Error('canvas.toBlob produced no image'));
+          return;
+        }
+        const reader = new FileReader();
+        reader.onload = () => resolve({
+          dataUrl: String(reader.result),
+          bytes: blob.size,
+        });
+        reader.onerror = () => reject(new Error('could not read the encoded frame'));
+        reader.readAsDataURL(blob);
+      }, 'image/jpeg', quality);
+    } catch (err) {
+      reject(err);
     }
-  }
-  throw new Error('This frame cannot fit the screenshot cap without changing dimensions.');
+  });
 }
 
-export function downloadCapture(canvas, filename = 'scrapforge-capture.jpg') {
-  const capture = encodeSubmissionJpeg(canvas);
-  const anchor = document.createElement('a');
-  anchor.href = capture.dataUrl;
-  anchor.download = filename;
-  anchor.hidden = true;
-  document.body.appendChild(anchor);
-  try {
-    anchor.click();
-  } finally {
-    anchor.remove();
+function encodeWithDataUrl(canvas, quality) {
+  const dataUrl = canvas.toDataURL('image/jpeg', quality);
+  return { dataUrl, bytes: dataUrlByteSize(dataUrl) };
+}
+
+// Encode the canvas as a JPEG data URL within maxBytes (default
+// MAX_FRAME_BYTES). Resolves to { dataUrl, bytes, quality, width,
+// height }: the first ladder step that fits, or the smallest step when
+// nothing fits. Rejects only when the canvas cannot be encoded at all.
+export async function captureFrame(canvas, options) {
+  const opts = options || {};
+  if (!canvas || !(canvas.width > 0) || !(canvas.height > 0)) {
+    throw new Error('captureFrame needs a canvas with a non-zero size');
   }
-  return { bytes: capture.bytes, quality: capture.quality };
+  const maxBytes = opts.maxBytes || MAX_FRAME_BYTES;
+  const ladder = opts.qualities || JPEG_QUALITY_LADDER;
+  const useBlob = typeof canvas.toBlob === 'function';
+  let smallest = null;
+  for (const quality of ladder) {
+    const encoded = useBlob
+      ? await encodeWithToBlob(canvas, quality)
+      : encodeWithDataUrl(canvas, quality);
+    const result = {
+      dataUrl: encoded.dataUrl,
+      bytes: encoded.bytes,
+      quality,
+      width: canvas.width,
+      height: canvas.height,
+    };
+    if (!smallest || result.bytes < smallest.bytes) smallest = result;
+    if (result.bytes <= maxBytes) return result;
+  }
+  return smallest;
 }

@@ -1,23 +1,43 @@
 // SCRAPFORGE — trials.js
-// Trial state machine + scoring. One trial run has four phases:
-//   BUILD (player welds, allowance + parts cap enforced)
-//   RUNNING (the sim runs; the goal is checked every tick)
-//   HELD (goal reached; hold timer counts down while the structure stands)
-//   DONE (verdict: score, medal, bolts earned, grade letter)
 //
-// Scoring, once, at completion:
-//   score = round(30,000Q + 10,000I + 5,000E + 5,000T), max 57,500.
-//   Q = measured metric / gold metric, clamped to [0, 1.25].
-//   I = unbroken original parts / original parts at Run.
-//   E = 1 - buildBoltsUsed / buildAllowance.
-//   T = clamp(1 - completionTime / timeLimit, 0, 1).
-// Medal floors: bronze 12,000 / silver 24,000 / gold 36,000.
-// Grades: C bronze, B silver, A gold; S = gold + score >= 45,000 +
-// integrity >= 90%. A run below bronze scores 0 for career purposes.
-// A result must come from measured physics state — never from elapsed
-// time alone.
+// One trial run: the state machine that turns a compiled world into a
+// score, a medal and a verdict. A run is plain data — no DOM, no audio,
+// no storage — so the same code drives the live game, the screenshot
+// staging and the Node regression harnesses.
+//
+// Phases:
+//   build    — the run exists but the clock has not started.
+//   running  — the sim is live; goals are checked every tick.
+//   held     — a height hold or a wreck settle is being judged.
+//   done     — the hold finished (height) or the timer/Enter ended it.
+//
+// Goals:
+//   span     — the cart must cross the gap (and stay out of the pit).
+//   height   — a point of the supported structure must sit above the
+//              bronze line for the whole hold; the medal is set by the
+//              lowest height seen during that hold, not the peak.
+//   distance — only the payload ball counts; a long static arm is not
+//              a launch. Bronze makes the run bankable, it does not end
+//              it — the player keeps flying for silver/gold and banks
+//              with Enter (or lets the timer end it).
+//   survive  — wrecking-ball contacts are judged one settle at a time.
+//              A contact is pending until its 2 s settle completes;
+//              a failed settle throws its contacts away, a completed
+//              one banks them. Nothing is ever scored twice.
+//
+// Scoring (see config.js for the weights):
+//   score = round(30,000Q + 10,000I + 5,000E + 5,000T)
+//   Q = measured metric / gold metric, capped at 1.25
+//   I = worst integrity seen during the run
+//   E = 1 - build bolts used / trial allowance
+//   T = 1 - elapsed / time limit
+// The medal is the lower of the score medal and the metric medal, so a
+// fast, cheap, intact run cannot out-medal its own measurement. A run
+// that never reached its goal scores 0.
 
 import {
+  TICK_HZ,
+  GROUND_Y,
   SCORE_Q_WEIGHT,
   SCORE_I_WEIGHT,
   SCORE_E_WEIGHT,
@@ -27,448 +47,394 @@ import {
   SCORE_MEDAL_GOLD_FLOOR,
   SCORE_S_FLOOR,
   SCORE_S_INTEGRITY,
-  MEDAL_REWARDS,
 } from './config.js';
 import { integrity, structureTop, payloadReach } from './physics.js';
-import { GROUND_Y } from './config.js';
-import { clamp } from './math.js';
 
 export const PHASE_BUILD = 'build';
 export const PHASE_RUNNING = 'running';
 export const PHASE_HELD = 'held';
 export const PHASE_DONE = 'done';
 
-const MEDAL_ORDER = [null, 'bronze', 'silver', 'gold'];
+// How long a wreck settle lasts, and how intact the world must stay for
+// a settle to count. Both are in the open: the HUD shows the countdown.
+const SETTLE_SECONDS = 2;
+const SETTLE_INTEGRITY_FLOOR = 0.5;
 
+// A cart counts as across once its centre is one-and-a-half radii past
+// the far cliff edge — the whole truck clear of the gap, with half a
+// radius to spare. Rolling onto the lip is not crossing it.
+const CROSS_CLEARANCE_RADII = 1.5;
+
+const MEDAL_RANK = { bronze: 1, silver: 2, gold: 3 };
+
+// ---------------------------------------------------------------------------
+// Run construction
+// ---------------------------------------------------------------------------
+
+// A fresh run. The save is accepted for signature compatibility with the
+// boot flow; nothing about the career leaks into a run — every field
+// starts at its neutral value so a restart can never inherit the last
+// attempt's hits, height, reach or crossing.
 export function createTrialRun(trial, save) {
+  void save;
   return {
     trial,
     phase: PHASE_BUILD,
-    elapsed: 0, // seconds in RUNNING/HELD
-    holdLeft: 0, // seconds of holding still to go
+    elapsed: 0,
+    finished: false,
     goalReached: false,
-    goalReachedAt: 0,
-    brokeAny: false,
-    maxHeight: 0, // px above ground reached (tower)
-    maxReach: 0, // px past the launch line (launch)
-    minIntegrity: 1,
-    hitsTaken: 0,
+
+    // Span: the truck mass the player picked in the build HUD.
+    cartMassKg: trial.metric.silver,
     partsUsed: 0,
     buildBoltsUsed: 0,
-    cartMassKg: trial.metric ? trial.metric.silver : 0,
-    cartProgress: 0, // 0..1 across the gap (span)
+    cartCrossed: false,
+    cartProgress: 0,
+
+    // Height: the peak, and the lowest height that survived a hold.
+    maxHeight: 0,
+    heldMinHeight: Infinity,
+
+    // Distance: the furthest the payload ball has flown.
+    maxReach: 0,
+
+    // Survive: contacts arrive as pending hits, become settled hits
+    // only when their settle completes. hitsTaken is the HUD total.
+    hitsTaken: 0,
+    pendingHits: 0,
+    settledHits: 0,
+    holdLeft: 0,
+    settleTarget: 0,
+    struckComponent: null,
+
+    // Worst integrity seen at any check (the score's I term).
+    minIntegrity: 1,
+    brokeAny: false,
+    ballContact: false,
+
+    // Results, filled in by finishTrial.
     score: 0,
     scoreParts: { Q: 0, I: 0, E: 0, T: 0 },
-    medal: null, // 'bronze' | 'silver' | 'gold'
-    grade: null, // 'C' | 'B' | 'A' | 'S' | 'D'
-    boltsEarned: 0,
-    firstClear: !save.trialsCleared[trial.id],
-    cartCrossed: false,
-    ballContact: false, // trial 12: the wrecking ball touched the bridge
-    heldMinHeight: 0, // tower: lowest height held during the whole hold
-    settledHits: 0, // survive: contacts whose settle completed successfully
-    pendingHits: 0, // survive: accepted contacts still awaiting judgment
-    settleTarget: 0, // snapshot of pendingHits when this settle last restarted
-    survivalPoints: null, // survive: joints of the struck flag structure
+    medal: null,
+    grade: null,
     verdict: '',
+    metricValue: 0,
+    boltsEarned: 0,
   };
 }
 
-export function medalForScore(score) {
-  if (score >= SCORE_MEDAL_GOLD_FLOOR) return 'gold';
-  if (score >= SCORE_MEDAL_SILVER_FLOOR) return 'silver';
-  if (score >= SCORE_MEDAL_BRONZE_FLOOR) return 'bronze';
-  return null;
+// ---------------------------------------------------------------------------
+// Goal checks — called once per tick while the run is live
+// ---------------------------------------------------------------------------
+
+// The worst integrity so far, refreshed at every check. Both goal checks
+// and the hold judge feed it, so a break at any moment counts.
+function noteIntegrity(run, world) {
+  const now = integrity(world);
+  if (now < run.minIntegrity) run.minIntegrity = now;
 }
 
-export function gradeForResult(score, medal, minIntegrity) {
-  if (medal === 'gold' && score >= SCORE_S_FLOOR && minIntegrity >= SCORE_S_INTEGRITY) return 'S';
-  if (medal === 'gold') return 'A';
-  if (medal === 'silver') return 'B';
-  if (medal === 'bronze') return 'C';
-  return 'D';
+// The top of the structure that actually took the hit. While no hit has
+// been recorded the whole supported structure counts (fixtures and
+// hand-built towers); once a component is struck, only that component
+// can carry the flag — a second tower standing elsewhere cannot rescue
+// a settle, and a low decoy cannot borrow a tall tower's flag.
+function flagTop(run, world) {
+  const struck = run.struckComponent;
+  if (struck && struck.length > 0) {
+    return structureTop(world, new Set(struck));
+  }
+  return structureTop(world);
 }
 
-// Incremental first-time medal bolts: reaching a medal pays that tier's
-// reward plus every lower tier's (bronze 20, then silver +25, gold +35
-// for trials 1–3). Replays pay nothing already earned.
-export function boltsForMedal(trialId, medal, alreadyMedal) {
-  if (!medal) return 0;
-  const table = MEDAL_REWARDS[trialId];
-  if (!table) return 0;
-  const order = ['bronze', 'silver', 'gold'];
-  const have = order.indexOf(alreadyMedal || '');
-  let bolts = 0;
-  for (let i = 0; i < order.length; i++) {
-    if (i <= order.indexOf(medal) && i > have) bolts += table[order[i]];
+function spanGoal(run, world, cartBall) {
+  const trial = run.trial;
+  const ball = cartBall || world.balls.find((b) => b.isCart);
+  if (!ball) return false;
+  const farEnd = trial.gap2 ? trial.gap2[1] : trial.gap[1];
+  const span = farEnd - trial.gap[0];
+  run.cartProgress = Math.min(
+    1,
+    Math.max(0, (ball.x - trial.gap[0]) / span),
+  );
+  if (ball.x > farEnd + (ball.r || 18) * CROSS_CLEARANCE_RADII) {
+    run.cartCrossed = true;
+    run.goalReached = true;
+    return true;
   }
-  return bolts;
+  return false;
 }
 
-// Q: measured metric over the gold metric, clamped to [0, 1.25].
-export function metricQuality(run) {
-  const t = run.trial;
-  const gold = t.metric.gold;
-  if (t.goal === 'span') {
-    if (run.cartCrossed) {
-      // Heavier truck = higher Q; crossing with the gold mass = 1.0,
-      // crossing heavier (up to 1,440 kg) reaches the 1.25 cap.
-      return clamp((run.cartMassKg / gold) * 1.0, 0, 1.25);
-    }
-    // Partial credit: progress across the gap times the mass ratio.
-    return clamp(run.cartProgress * (run.cartMassKg / gold), 0, 1);
-  }
-  if (t.goal === 'height') {
-    return clamp(run.maxHeight / gold, 0, 1.25);
-  }
-  if (t.goal === 'distance') {
-    return clamp(run.maxReach / gold, 0, 1.25);
-  }
-  if (t.goal === 'survive') {
-    // Q is the hits the tower STOOD THROUGH (settled), not the hits it
-    // took — a hit that collapsed the tower during its settle earns no
-    // credit (v1.1 used hitsTaken, so a collapsing tower scored for the
-    // hit that destroyed it).
-    const base = (run.settledHits || 0) / gold;
-    // Surviving with zero breaks earns the 1.25 cap.
-    return clamp(base + (run.minIntegrity >= 1 ? 0.25 : 0), 0, 1.25);
-  }
-  return 0;
-}
-
-// Called after the game's contact throttle permits another hit.
-// A wreck trial requires contact with a supported, flag-height component;
-// separate low decoys cannot supply hits for an untouched tower.
-// (v1.3 bug: every wreck-hit incremented hitsTaken, while structureTop
-// found the highest supported structure anywhere — a low sacrificial
-// structure could take the hits while a separate tower held the flag.)
-export function recordWreckHit(run, event) {
-  if (run.trial.goal === 'survive') {
-    const component = event.component;
-    if (
-      !event.supported ||
-      !Array.isArray(component) ||
-      component.length === 0 ||
-      !Number.isFinite(event.componentTop) ||
-      GROUND_Y - event.componentTop < run.trial.flagHeight
-    ) {
-      return false;
-    }
-    if (
-      run.survivalPoints &&
-      !component.some((point) => run.survivalPoints.has(point))
-    ) {
-      return false;
-    }
-    if (!run.survivalPoints) {
-      run.survivalPoints = new Set(component);
-    }
-
-    // Total contacts and successfully survived contacts are different
-    // measurements. A failed settle must not remain eligible for a
-    // later award merely because hitsTaken is cumulative.
-    run.pendingHits = (run.pendingHits || 0) + 1;
-  }
-
-  run.hitsTaken += 1;
+function heightGoal(run, world) {
+  const trial = run.trial;
+  const height = GROUND_Y - structureTop(world);
+  if (height > run.maxHeight) run.maxHeight = height;
+  if (height < trial.metric.bronze) return false;
+  // Bronze reached: the hold begins. The medal will be set by the
+  // lowest height seen during the hold, so remember where it started.
+  run.phase = PHASE_HELD;
+  run.holdLeft = trial.holdSeconds || 8;
+  run.heldMinHeight = height;
+  run.goalReached = true;
   return true;
 }
 
-// Goal check, called every tick while RUNNING. Returns true when the goal
-// is met (moves the run into HELD with a hold timer, or straight to DONE
-// for instant goals like distance).
-//
-// COMPLETION IS BRONZE, the medal is performance: a bronze-level
-// performance must complete the run (a silver/gold performance completes
-// it too, and earns the higher medal from the measured metric). v1
-// required the GOLD threshold to complete anything, so a bronze/silver
-// run timed out and scored 0 — the goal was unreachable for most players.
-//
-// DISTANCE / SURVIVE DO NOT AUTO-FINISH at bronze (v1.1 did, so a player
-// could never reach silver/gold in one run — the run ended the moment
-// bronze was touched). Reaching bronze makes the run BANKABLE; the run
-// keeps going until the timer expires or the player presses Enter
-// (canFinishTrial), so the payload can fly further and the tower can
-// take more hits. Span still finishes at once on crossing; height /
-// survive still use the HELD settle.
-export function checkGoal(run, world, cart) {
-  const t = run.trial;
-  if (run.phase !== PHASE_RUNNING) return false;
-  run.minIntegrity = Math.min(run.minIntegrity, integrity(world));
-  const top = structureTop(
-    world,
-    t.goal === 'survive' ? run.survivalPoints : null,
-  );
-  run.maxHeight = Math.max(run.maxHeight, GROUND_Y - top);
-  // Launch distance measures the PAYLOAD BALL only — a long static arm
-  // reaching across the yard is not a launch (v1 measured every point
-  // and ball, so a static arm counted as "distance").
-  run.maxReach = Math.max(run.maxReach, payloadReach(world, t.payloadX || 0));
-
-  if (t.goal === 'span') {
-    // The cart must reach the far cliff (past the gap's far edge).
-    const farEdge = t.gap2 ? t.gap2[1] : t.gap[1];
-    const gapStart = t.gap[0];
-    if (cart) {
-      run.cartProgress = clamp((cart.x - gapStart) / (farEdge - gapStart), 0, 1);
-      if (cart.x > farEdge + 20) {
-        run.cartCrossed = true;
-        run.goalReached = true;
-        run.holdLeft = 0;
-        return true;
-      }
-    }
-    return false;
-  }
-  if (t.goal === 'height') {
-    // heightTarget is the BRONZE height (see yards.js). The medal is set
-    // by the height that SURVIVES the hold (see checkHold), so a taller
-    // tower still earns silver/gold.
-    if (top <= t.heightTarget) {
-      run.goalReached = true;
-      run.heldMinHeight = GROUND_Y - top;
-      run.holdLeft = t.holdSeconds || 8;
-      run.phase = PHASE_HELD;
-      return true;
-    }
-    return false;
-  }
-  if (t.goal === 'distance') {
-    // Bronze makes the run bankable; it does NOT stop the payload.
-    // The run ends on Enter (canFinishTrial) or the timer.
-    run.goalReached = run.maxReach >= t.metric.bronze;
-    return false;
-  }
-  if (t.goal === 'survive') {
-    run.goalReached =
-      (run.settledHits || 0) >= t.metric.bronze;
-
-    const flagUp =
-      top <= GROUND_Y - (t.flagHeight || 0);
-
-    // Judge every new contact, including contacts below the bronze
-    // count. Otherwise an early failed contact could wait unjudged
-    // until a later contact reaches the medal threshold.
-    if ((run.pendingHits || 0) > 0 && flagUp) {
-      run.settleTarget = run.pendingHits;
-      run.holdLeft = 2;
-      run.phase = PHASE_HELD;
-      return true;
-    }
-
-    return false;
-  }
+function distanceGoal(run, world) {
+  const trial = run.trial;
+  const reach = payloadReach(world, trial.payloadX);
+  if (reach > run.maxReach) run.maxReach = reach;
+  if (reach >= trial.metric.bronze) run.goalReached = true;
+  // Bronze only makes the run bankable — it keeps flying for more.
   return false;
 }
 
-// Can the player bank this run with Enter? Distance banks its achieved
-// range while RUNNING. Survive banks only previously settled hits,
-// including while a later hit is still settling — unsettled hits never
-// increase the banked metric. Span finishes on crossing and height on its
-// hold, so Enter does nothing there. (v1.2 bug: this required goalReached,
-// which a new unsettled hit clears — so a survive run with earlier
-// settled hits could not be banked during a later settle, and the
-// timeout then revoked them.)
-export function canFinishTrial(run) {
-  if (!run || run.finished) return false;
-
-  if (run.trial.goal === 'distance') {
-    return run.phase === PHASE_RUNNING && run.goalReached;
-  }
-
-  if (run.trial.goal === 'survive') {
-    const active = run.phase === PHASE_RUNNING || run.phase === PHASE_HELD;
-    return active && (run.settledHits || 0) >= run.trial.metric.bronze;
-  }
-
-  return false;
+function surviveGoal(run, world) {
+  const trial = run.trial;
+  if (run.pendingHits <= 0) return false;
+  const height = GROUND_Y - flagTop(run, world);
+  if (height < trial.flagHeight) return false;
+  // The flag is up and there are unjudged contacts: open a settle for
+  // exactly the contacts waiting now. Contacts that arrive mid-settle
+  // belong to the next one.
+  run.phase = PHASE_HELD;
+  run.holdLeft = SETTLE_SECONDS;
+  run.settleTarget = run.pendingHits;
+  return true;
 }
 
-// Hold timer: while HELD, the structure must keep the goal true; if it
-// falls apart, the run drops back to RUNNING (the goal must be re-earned).
-// minIntegrity is tracked during the hold too — a tower that sheds beams
-// while holding must not keep a perfect integrity score.
-//
-// HEIGHT: the awarded height is the LOWEST height held during the whole
-// hold (heldMinHeight), not the peak before it — a tower that spikes to
-// gold height and then sags to bronze during the hold earns bronze.
-// SURVIVE: a completed settle banks the hits (settledHits) and returns
-// to RUNNING so the player can pursue more hits; a failed settle keeps
-// the previously banked hits (the collapse is punished by integrity,
-// not by wiping the hits already survived).
+export function checkGoal(run, world, cartBall) {
+  if (!run || run.phase !== PHASE_RUNNING) return false;
+  if (world) noteIntegrity(run, world);
+  switch (run.trial.goal) {
+    case 'span': return spanGoal(run, world, cartBall);
+    case 'height': return heightGoal(run, world);
+    case 'distance': return distanceGoal(run, world);
+    case 'survive': return surviveGoal(run, world);
+    default: return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Holds and settles — judged once per tick while the run is held
+// ---------------------------------------------------------------------------
+
 export function checkHold(run, world) {
-  const t = run.trial;
-  if (run.phase !== PHASE_HELD) return;
+  if (!run || run.phase !== PHASE_HELD) return false;
+  if (world) noteIntegrity(run, world);
+  const trial = run.trial;
 
-  run.minIntegrity = Math.min(
-    run.minIntegrity,
-    integrity(world),
-  );
-
-  const top = structureTop(
-    world,
-    t.goal === 'survive' ? run.survivalPoints : null,
-  );
-
-  let stillHolding = false;
-
-  if (t.goal === 'height') {
-    stillHolding = top <= t.heightTarget + 12;
-  } else if (t.goal === 'survive') {
-    // Settle: the flag must still be up (12 px of sway allowed) and the
-    // structure at least half intact after the qualifying hit.
-    stillHolding =
-      top <= GROUND_Y - (t.flagHeight || 0) + 12 &&
-      run.minIntegrity >= 0.5;
-  }
-
-  if (!stillHolding) {
-    run.phase = PHASE_RUNNING;
-    run.holdLeft = 0;
-
-    if (t.goal === 'survive') {
-      // These contacts failed their judgment. Preserve previously
-      // settled hits, but never allow failed contacts to be awarded
-      // by a later recovery or a later successful contact.
-      run.pendingHits = 0;
-      run.settleTarget = 0;
-      run.goalReached =
-        (run.settledHits || 0) >= t.metric.bronze;
-    } else {
-      // A failed height hold re-earns from scratch.
+  if (trial.goal === 'height') {
+    const height = GROUND_Y - structureTop(world);
+    if (height > run.maxHeight) run.maxHeight = height;
+    if (height < run.heldMinHeight) run.heldMinHeight = height;
+    if (height < trial.metric.bronze) {
+      // Sagged below bronze mid-hold: the hold is void, try again.
+      run.phase = PHASE_RUNNING;
       run.goalReached = false;
+      return false;
     }
-
-    return;
+  } else if (trial.goal === 'survive') {
+    const height = GROUND_Y - flagTop(run, world);
+    if (height < trial.flagHeight || integrity(world) < SETTLE_INTEGRITY_FLOOR) {
+      // The settle failed: its contacts are discarded, never banked.
+      // Hits settled by earlier settles stay banked.
+      run.pendingHits = Math.max(0, run.pendingHits - run.settleTarget);
+      run.settleTarget = 0;
+      run.phase = PHASE_RUNNING;
+      run.goalReached = run.settledHits >= trial.metric.bronze;
+      return false;
+    }
+  } else {
+    return false;
   }
 
-  if (t.goal === 'height') {
-    run.heldMinHeight = Math.min(
-      run.heldMinHeight,
-      GROUND_Y - top,
+  run.holdLeft -= 1 / TICK_HZ;
+  if (run.holdLeft > 0) return false;
+
+  if (trial.goal === 'height') {
+    run.phase = PHASE_DONE;
+    run.goalReached = true;
+    return true;
+  }
+
+  // Survive: the settle held — bank the contacts it was judging and go
+  // back to running, so the player can chase the next medal or bank.
+  run.settledHits += run.settleTarget;
+  run.pendingHits = Math.max(0, run.pendingHits - run.settleTarget);
+  run.settleTarget = 0;
+  run.phase = PHASE_RUNNING;
+  run.goalReached = run.settledHits >= trial.metric.bronze;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Banking — can the player end the run now with Enter?
+// ---------------------------------------------------------------------------
+
+export function canFinishTrial(run) {
+  if (!run || run.finished || run.phase === PHASE_DONE) return false;
+  const trial = run.trial;
+  if (trial.goal === 'distance') {
+    return run.goalReached && run.phase === PHASE_RUNNING;
+  }
+  if (trial.goal === 'survive') {
+    // Banked hits stay bankable even while a later settle is running.
+    return (
+      run.settledHits >= trial.metric.bronze &&
+      (run.phase === PHASE_RUNNING || run.phase === PHASE_HELD)
     );
   }
-
-  if (
-    t.goal === 'survive' &&
-    run.pendingHits !== run.settleTarget
-  ) {
-    // Another accepted contact requires a fresh uninterrupted settle.
-    run.settleTarget = run.pendingHits;
-    run.holdLeft = 2;
-  }
-
-  run.holdLeft -= 1 / 60;
-  if (run.holdLeft > 0) return;
-
-  if (t.goal === 'height') {
-    // Award the height that survived the entire hold.
-    run.maxHeight = run.heldMinHeight;
-    run.phase = PHASE_DONE;
-    return;
-  }
-
-  if (t.goal === 'survive') {
-    run.settledHits =
-      (run.settledHits || 0) + (run.pendingHits || 0);
-
-    run.pendingHits = 0;
-    run.settleTarget = 0;
-    run.holdLeft = 0;
-
-    run.goalReached =
-      run.settledHits >= t.metric.bronze;
-
-    // Below-bronze contacts may settle successfully, but canFinishTrial
-    // still requires the contract's bronze count before banking.
-    // Back to RUNNING: the player may bank with Enter or keep going
-    // for more hits until the timer expires.
-    run.phase = PHASE_RUNNING;
-  }
+  // Span ends on the crossing, height ends on its hold.
+  return false;
 }
 
-// The measured metric that decides the medal: the truck mass that
-// crossed, the height that survived the hold, the payload's reach, or
-// the hits the tower stood through. The score alone never decides the
-// medal (v1.1 let a silver-mass crossing take gold on integrity +
-// efficiency + time bonuses, so the advertised numbers meant nothing).
+// ---------------------------------------------------------------------------
+// Wreck hits — only survive trials score them, and only on the structure
+// that was actually struck
+// ---------------------------------------------------------------------------
+
+export function recordWreckHit(run, ev) {
+  if (!run || run.trial.goal !== 'survive') return false;
+  if (!ev || !Array.isArray(ev.component) || ev.component.length === 0) {
+    return false;
+  }
+  if (!ev.supported) return false;
+  if (typeof ev.componentTop !== 'number') return false;
+  // The struck component's top must reach the flag line: a hit on a
+  // stump that never held the flag is not a survived hit.
+  if (ev.componentTop > GROUND_Y - run.trial.flagHeight) return false;
+  // After the first hit, every later hit must touch the same structure.
+  // A second tower cannot lend its hits to the first.
+  if (run.struckComponent && run.struckComponent.length > 0) {
+    const first = run.struckComponent;
+    if (!ev.component.some((p) => first.includes(p))) return false;
+  } else {
+    run.struckComponent = ev.component;
+  }
+  run.hitsTaken += 1;
+  run.pendingHits += 1;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Scoring
+// ---------------------------------------------------------------------------
+
+// The measured metric the score and the medal are both built from.
+// Span pays the truck mass only when it crossed; height pays the height
+// that survived the whole hold; distance pays the furthest the payload
+// flew; survive pays the hits that settled.
 function completedMetric(run) {
   switch (run.trial.goal) {
     case 'span':
       return run.cartCrossed ? run.cartMassKg : 0;
     case 'height':
-      return run.maxHeight;
+      return Number.isFinite(run.heldMinHeight) ? run.heldMinHeight : 0;
     case 'distance':
       return run.maxReach;
     case 'survive':
-      return run.settledHits || 0;
+      return run.settledHits;
     default:
       return 0;
   }
 }
 
-function metricMedal(run) {
-  const value = completedMetric(run);
-  const metric = run.trial.metric;
-  if (value >= metric.gold) return 'gold';
-  if (value >= metric.silver) return 'silver';
-  if (value >= metric.bronze) return 'bronze';
+function metricMedal(run, metric) {
+  const m = run.trial.metric;
+  if (metric >= m.gold) return 'gold';
+  if (metric >= m.silver) return 'silver';
+  if (metric >= m.bronze) return 'bronze';
   return null;
 }
 
-// Finish a run: score it from measured state, award the medal + bolts,
-// write the verdict line the results screen shows. Called once, when the
-// phase becomes DONE or the timer expires.
-export function finishTrial(run, world) {
-  const t = run.trial;
-  const Q = metricQuality(run);
-  const I = run.minIntegrity;
-  const E = clamp(1 - run.buildBoltsUsed / Math.max(1, t.allowance), 0, 1);
-  const T = clamp(1 - run.elapsed / t.timeLimit, 0, 1);
-  // The medal is the LOWER of the score medal and the metric medal: a
-  // run that never met the advertised metric cannot take a higher medal
-  // on bonuses alone.
-  const allowedMedal = metricMedal(run);
-  let score = 0;
-  if (run.goalReached && allowedMedal) {
-    score = Math.round(
-      SCORE_Q_WEIGHT * Q + SCORE_I_WEIGHT * I + SCORE_E_WEIGHT * E + SCORE_T_WEIGHT * T,
-    );
-  }
-  // Below bronze scores 0 for career purposes.
-  if (score < SCORE_MEDAL_BRONZE_FLOOR) score = 0;
-  run.score = score;
-  run.scoreParts = {
-    Q: Math.round(SCORE_Q_WEIGHT * Q),
-    I: Math.round(SCORE_I_WEIGHT * I),
-    E: Math.round(SCORE_E_WEIGHT * E),
-    T: Math.round(SCORE_T_WEIGHT * T),
-  };
-  const scoreMedal = medalForScore(score);
-  const medalIndex = Math.min(
-    MEDAL_ORDER.indexOf(scoreMedal),
-    MEDAL_ORDER.indexOf(allowedMedal),
-  );
-  run.medal = score ? MEDAL_ORDER[medalIndex] : null;
-  run.grade = gradeForResult(score, run.medal, run.minIntegrity);
-  run.boltsEarned = 0; // awarded by progression.js against the save
-  if (run.goalReached && run.medal) {
-    run.verdict =
-      run.medal === 'gold'
-        ? 'GOLD — the yard applauds. Nothing broke that mattered.'
-        : run.medal === 'silver'
-          ? 'SILVER — solid work. Faster or leaner would make it gold.'
-          : 'BRONZE — it held. Now make it hold beautifully.';
-  } else if (run.goalReached) {
-    run.verdict = 'GOAL REACHED — but below bronze. Faster, leaner, stronger.';
-  } else {
-    run.verdict =
-      run.minIntegrity < 0.5
-        ? 'COLLAPSED — the yard swept up the pieces. Weld stronger.'
-        : 'NOT CLEARED — the goal is still standing there. Try again.';
-  }
-  return run;
+function lowerMedal(a, b) {
+  if (!a) return null;
+  if (!b) return null;
+  return MEDAL_RANK[a] <= MEDAL_RANK[b] ? a : b;
 }
 
-// Backwards-compatible alias.
-export const finishRun = finishTrial;
+export function gradeForResult(score, medal, minIntegrity) {
+  if (!medal) return 'D';
+  if (
+    medal === 'gold' &&
+    score >= SCORE_S_FLOOR &&
+    minIntegrity >= SCORE_S_INTEGRITY
+  ) {
+    return 'S';
+  }
+  if (medal === 'gold') return 'A';
+  if (medal === 'silver') return 'B';
+  return 'C';
+}
+
+function metres(px) {
+  return (Math.max(0, px || 0) / 20).toFixed(1).replace(/\.0$/, '');
+}
+
+function successVerdict(run) {
+  switch (run.trial.goal) {
+    case 'span':
+      return `The ${run.cartMassKg} kg truck crossed the gap.`;
+    case 'height':
+      return `Held ${metres(run.heldMinHeight)} m through the full count.`;
+    case 'distance':
+      return `Payload flew ${metres(run.maxReach)} m.`;
+    case 'survive':
+      return `Survived ${run.settledHits} hits with the flag still up.`;
+    default:
+      return 'Trial complete.';
+  }
+}
+
+function failedVerdict(run) {
+  switch (run.trial.goal) {
+    case 'span':
+      return 'The truck never crossed the gap.';
+    case 'height':
+      return 'The flag never held.';
+    case 'distance':
+      return 'The payload fell short of bronze range.';
+    case 'survive':
+      return 'The flag came down.';
+    default:
+      return 'Trial failed.';
+  }
+}
+
+export function finishTrial(run, world) {
+  void world;
+  const trial = run.trial;
+  const metric = completedMetric(run);
+  run.metricValue = metric;
+  const cap = metricMedal(run, metric);
+  if (!run.goalReached || !cap) {
+    run.score = 0;
+    run.scoreParts = { Q: 0, I: 0, E: 0, T: 0 };
+    run.medal = null;
+    run.grade = 'D';
+    run.verdict = failedVerdict(run);
+    return run;
+  }
+  const q = Math.min(metric / trial.metric.gold, 1.25);
+  const parts = {
+    Q: SCORE_Q_WEIGHT * q,
+    I: SCORE_I_WEIGHT * run.minIntegrity,
+    E: SCORE_E_WEIGHT * (1 - run.buildBoltsUsed / trial.allowance),
+    T: SCORE_T_WEIGHT * (1 - run.elapsed / trial.timeLimit),
+  };
+  const score = Math.round(parts.Q + parts.I + parts.E + parts.T);
+  run.scoreParts = parts;
+  run.score = score;
+  const scoreMedal =
+    score >= SCORE_MEDAL_GOLD_FLOOR
+      ? 'gold'
+      : score >= SCORE_MEDAL_SILVER_FLOOR
+        ? 'silver'
+        : score >= SCORE_MEDAL_BRONZE_FLOOR
+          ? 'bronze'
+          : null;
+  run.medal = lowerMedal(scoreMedal, cap);
+  run.grade = gradeForResult(score, run.medal, run.minIntegrity);
+  run.verdict = run.medal ? successVerdict(run) : failedVerdict(run);
+  return run;
+}

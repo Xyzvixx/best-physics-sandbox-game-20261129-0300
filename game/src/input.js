@@ -1,88 +1,120 @@
 // SCRAPFORGE — input.js
-// Keyboard + mouse, in one place. The game layer subscribes to the events
-// it needs; this module only normalises them (canvas coordinates, key
-// names) and tracks held keys. No sim logic lives here.
+// Mouse and keyboard wiring between the canvas and the game. This
+// module owns no game logic: it translates raw browser events into the
+// two things boot.js consumes — a canvas-space point for the mouse and
+// a lowercased key name for the keyboard — and keeps the small pieces
+// of state boot.js reads back (the pointer position and the set of
+// keys currently held down).
 //
-// Mouse: position in canvas pixels (canvas is 1280x800, scaled by CSS).
-// Keys (the real map — see boot.js onKey and ui.js SHORTCUTS): Space
-// run/pause, Z undo, Y redo, C copy, V mirror, Q/E/R rotate, F rockets,
-// H help, M mute, Delete/Backspace remove (hover a part), 1-9/0 and
-// Shift+1-4 select toolbar slots, Esc pause, 1/2/3 spawn in sandbox.
-
-// Keys whose default browser action would scroll or otherwise fight the
-// game; suppressed on keydown.
-const SCROLL_KEYS = [' ', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
-
-function normalizeKey(key) {
-  return key.length === 1 ? key.toLowerCase() : key;
-}
+// The canvas is drawn at 1280x800 but CSS may scale it, so every mouse
+// coordinate is mapped through getBoundingClientRect: the rect gives
+// the on-screen size, and the ratio of canvas pixels to screen pixels
+// turns a client coordinate into a world coordinate.
 
 export function createInput(canvas) {
   const input = {
-    mouse: { x: 0, y: 0, down: false, rightDown: false },
+    // Last pointer position in canvas pixels (1280x800 space).
+    mouse: { x: 0, y: 0 },
+    // Keys currently held, stored exactly as the browser reports them
+    // (e.key: 'Shift', 'a', ' ' ...). Tests and boot.js add and remove
+    // entries directly, so this stays a plain public Set.
     keys: new Set(),
-    // Callbacks the game layer assigns.
+    // Slots boot.js fills in: called with a canvas-space point and the
+    // original event (mouse), or with the lowercased key (keyboard).
     onMouseDown: null,
-    onMouseUp: null,
     onMouseMove: null,
     onKey: null,
-    onWheel: null,
-    toCanvas(clientX, clientY) {
-      const rect = canvas.getBoundingClientRect();
-      return {
-        x: ((clientX - rect.left) / rect.width) * canvas.width,
-        y: ((clientY - rect.top) / rect.height) * canvas.height,
-      };
+    // True while the named key is held. The comparison is
+    // case-insensitive, so isDown('Shift') finds a stored 'Shift' and
+    // isDown('shift') finds it too.
+    isDown(name) {
+      if (typeof name !== 'string') return false;
+      if (input.keys.has(name)) return true;
+      const lower = name.toLowerCase();
+      if (input.keys.has(lower)) return true;
+      const titled = lower.charAt(0).toUpperCase() + lower.slice(1);
+      return input.keys.has(titled);
     },
-    attach() {
-      canvas.addEventListener('mousemove', (e) => {
-        const p = this.toCanvas(e.clientX, e.clientY);
-        this.mouse.x = p.x;
-        this.mouse.y = p.y;
-        if (this.onMouseMove) this.onMouseMove(p, e);
-      });
-      canvas.addEventListener('mousedown', (e) => {
-        const p = this.toCanvas(e.clientX, e.clientY);
-        this.mouse.x = p.x;
-        this.mouse.y = p.y;
-        if (e.button === 0) this.mouse.down = true;
-        if (e.button === 2) this.mouse.rightDown = true;
-        if (this.onMouseDown) this.onMouseDown(p, e);
-        e.preventDefault();
-      });
-      window.addEventListener('mouseup', (e) => {
-        const p = this.toCanvas(e.clientX, e.clientY);
-        if (e.button === 0) this.mouse.down = false;
-        if (e.button === 2) this.mouse.rightDown = false;
-        if (this.onMouseUp) this.onMouseUp(p, e);
-      });
-      canvas.addEventListener('contextmenu', (e) => e.preventDefault());
-      canvas.addEventListener('wheel', (e) => {
-        if (this.onWheel) this.onWheel(e.deltaY);
-        e.preventDefault();
-      }, { passive: false });
-      window.addEventListener('keydown', (e) => {
-        // Ignore repeats for action keys; held keys still register.
-        if (!e.repeat) {
-          if (this.onKey) this.onKey(e.key, e);
-        }
-        this.keys.add(normalizeKey(e.key));
-        if (SCROLL_KEYS.includes(e.key)) {
-          e.preventDefault();
-        }
-      });
-      window.addEventListener('keyup', (e) => {
-        this.keys.delete(normalizeKey(e.key));
-      });
-      window.addEventListener('blur', () => {
-        this.keys.clear();
-        this.mouse.down = false;
-        this.mouse.rightDown = false;
-      });
-    },
-    isDown(key) {
-      return this.keys.has(normalizeKey(key));
-    },
+    attach,
+    detach,
   };
+
+  let attached = false;
+
+  function toCanvasPoint(e) {
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = rect.width > 0 ? canvas.width / rect.width : 1;
+    const scaleY = rect.height > 0 ? canvas.height / rect.height : 1;
+    return {
+      x: (e.clientX - rect.left) * scaleX,
+      y: (e.clientY - rect.top) * scaleY,
+    };
+  }
+
+  function handleMouseMove(e) {
+    const p = toCanvasPoint(e);
+    input.mouse.x = p.x;
+    input.mouse.y = p.y;
+    if (typeof input.onMouseMove === 'function') input.onMouseMove(p, e);
+  }
+
+  function handleMouseDown(e) {
+    const p = toCanvasPoint(e);
+    input.mouse.x = p.x;
+    input.mouse.y = p.y;
+    if (typeof input.onMouseDown === 'function') input.onMouseDown(p, e);
+  }
+
+  function handleKeyDown(e) {
+    input.keys.add(e.key);
+    // Space scrolls the page; the game uses it to run and pause.
+    if (e.key === ' ') e.preventDefault();
+    if (typeof input.onKey === 'function') {
+      input.onKey(String(e.key).toLowerCase());
+    }
+  }
+
+  function handleKeyUp(e) {
+    input.keys.delete(e.key);
+  }
+
+  // Losing the window (alt-tab, devtools) drops keyup events, which
+  // would leave Shift "held" forever. Clear the set on blur instead.
+  function handleBlur() {
+    input.keys.clear();
+  }
+
+  function handleContextMenu(e) {
+    // Right-click cancels a beam in progress; the browser menu must
+    // never pop up over the yard instead.
+    e.preventDefault();
+  }
+
+  function attach() {
+    if (attached) return;
+    attached = true;
+    canvas.addEventListener('mousemove', handleMouseMove);
+    canvas.addEventListener('mousedown', handleMouseDown);
+    canvas.addEventListener('contextmenu', handleContextMenu);
+    if (typeof window !== 'undefined' && window.addEventListener) {
+      window.addEventListener('keydown', handleKeyDown);
+      window.addEventListener('keyup', handleKeyUp);
+      window.addEventListener('blur', handleBlur);
+    }
+  }
+
+  function detach() {
+    if (!attached) return;
+    attached = false;
+    canvas.removeEventListener('mousemove', handleMouseMove);
+    canvas.removeEventListener('mousedown', handleMouseDown);
+    canvas.removeEventListener('contextmenu', handleContextMenu);
+    if (typeof window !== 'undefined' && window.removeEventListener) {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', handleBlur);
+    }
+  }
+
   return input;
 }

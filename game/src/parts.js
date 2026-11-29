@@ -1,235 +1,202 @@
 // SCRAPFORGE — parts.js
-// The 14-part catalog. Two economies share these numbers:
-//  - research (bank bolts): a license bought ONCE, forever, from medal
-//    earnings. The four Tier I licenses are granted free. The ten paid
-//    licenses cost exactly 1,240 bank bolts combined — the same 1,240 a
-//    perfect career earns, so a player who golds everything can own all.
-//  - build bolts: a refundable per-trial allowance. Placing a part spends
-//    build bolts; deleting it refunds them in full.
 //
-// What each part becomes in the physics world:
-//  - beam parts create two points + a beam (welded to nearby points)
-//  - wheel parts create a point + a rolling circle (optional motor)
-//  - rocket / balloon parts attach to the nearest point of the structure
-//  - anchor parts pin one joint to permitted foundation (invMass 0)
+// The fourteen-part catalog: everything the player can weld. Each part
+// is one row of data — the build screen, the wallet and the physics
+// compiler all read the same row, so a part can never cost one thing
+// in the toolbar and weigh another in the sim.
 //
-// breakStrain: the strain at which a beam snaps (see physics.js).
-// mass: heavier parts make heavier points (inverse mass = 1/mass).
-// length: the beam length in px at placement (rotatable with Q/E).
+// A part row:
+//   id, name       — 'scrap-beam', 'Scrap Beam'; the id is the save key.
+//   kind           — 'beam' (two clicks, a constraint between two
+//                    joints), 'wheel', 'rocket', 'balloon' or 'anchor'
+//                    (one click, attached to a joint).
+//   material       — what it is made of; the toolbar icon tints steel
+//                    grey and everything else safety orange.
+//   tier           — research tier 1–4; see PART_TIERS for the
+//                    foundry tier each catalog tier needs.
+//   research       — bank bolts to own the license forever. The four
+//                    tier-1 parts are granted free; the other ten cost
+//                    1,240 between them — exactly what a perfect career
+//                    earns, so nothing is left over and nothing is
+//                    short.
+//   build          — bolts a placement costs from the trial allowance
+//                    (refunded on delete; loaners cost 0).
+//   mass           — kilograms. A beam splits its mass half-and-half
+//                    over its two endpoint joints; a point part puts
+//                    its whole mass on the joint it hangs from.
+//   length         — longest beam the part can be placed as, in pixels
+//                    (a placement may stretch to 1.6× this). Point
+//                    parts use 0.
+//   breakStrain    — stretch past rest length that snaps the beam.
+//                    The wrecking ball can only mark beams at 0.10 or
+//                    below, so girders and armor hold against it.
+//   radius         — wheel / attachment radius in pixels.
+//   motor          — wheel drive speed in px/s (0 = free-rolling).
+//   thrust         — rocket push in force units while lit.
+//   fuelTicks      — rocket burn time, in 1/60 s ticks.
+//   lift           — balloon upward pull in force units.
+//
+// Solver kinds (beamKindForPart): most beams are plain 'girder'
+// constraints. A piston breathes (its rest length cycles), a coil
+// spring is an XPBD-compliant constraint that stretches far before
+// it snaps, and a servo piston holds exactly the length it was
+// placed at.
 
-export const PARTS_14 = [
+const PART_ROWS = [
   {
-    id: 'scrap-beam', name: 'Scrap Beam', tier: 1, research: 0, build: 6,
-    kind: 'beam', material: 'girder', length: 96, breakStrain: 0.08, mass: 12,
-    blurb: 'Inexpensive general member. Triangles hold — rectangles fold.',
+    id: 'scrap-beam', name: 'Scrap Beam', kind: 'beam', material: 'scrap',
+    tier: 1, research: 0, build: 6, mass: 12, length: 96,
+    breakStrain: 0.08,
   },
   {
-    id: 'cross-brace', name: 'Cross Brace', tier: 1, research: 0, build: 8,
-    kind: 'beam', material: 'steel', length: 96, breakStrain: 0.1, mass: 6,
-    blurb: 'Lightweight triangulation. The cheapest way to stop a shear.',
+    id: 'cross-brace', name: 'Cross Brace', kind: 'beam', material: 'scrap',
+    tier: 1, research: 0, build: 8, mass: 6, length: 96,
+    breakStrain: 0.10,
   },
   {
-    id: 'deck-panel', name: 'Deck Panel', tier: 1, research: 0, build: 16,
-    kind: 'beam', material: 'deck', length: 96, breakStrain: 0.1, mass: 30,
-    blurb: 'A rolling surface: carts drive across it. Weld it flat.',
+    id: 'deck-panel', name: 'Deck Panel', kind: 'beam', material: 'wood',
+    tier: 1, research: 0, build: 16, mass: 30, length: 96,
+    breakStrain: 0.10,
   },
   {
-    id: 'wheel', name: 'Wheel', tier: 1, research: 0, build: 24,
-    kind: 'wheel', material: 'steel', radius: 22, motor: 0, mass: 24,
-    blurb: 'Free-rolling circle with an axle port. Bolt it under anything.',
+    id: 'wheel', name: 'Wheel', kind: 'wheel', material: 'scrap',
+    tier: 1, research: 0, build: 24, mass: 24, length: 0,
+    breakStrain: 0.10, radius: 22, motor: 0,
   },
   {
-    id: 'girder', name: 'Reinforced Girder', tier: 2, research: 40, build: 24,
-    kind: 'beam', material: 'girder', length: 96, breakStrain: 0.12, mass: 22,
-    blurb: 'High-load member for the spans that matter.',
+    id: 'girder', name: 'Reinforced Girder', kind: 'beam', material: 'steel',
+    tier: 2, research: 40, build: 24, mass: 22, length: 96,
+    breakStrain: 0.12,
   },
   {
-    id: 'anchor-foot', name: 'Anchor Foot', tier: 2, research: 60, build: 20,
-    kind: 'anchor', material: 'steel', mass: 30,
-    blurb: 'Pins one joint to permitted foundation. Foundations start here.',
+    id: 'anchor-foot', name: 'Anchor Foot', kind: 'anchor', material: 'steel',
+    tier: 2, research: 60, build: 20, mass: 30, length: 0,
+    breakStrain: 0.16, radius: 5,
   },
   {
-    id: 'motor-hub', name: 'Motor Hub', tier: 2, research: 80, build: 20,
-    kind: 'wheel', material: 'steel', radius: 24, motor: 260, mass: 8,
-    blurb: 'A salvaged motor in a hub. Drives its wheel forward on its own.',
+    id: 'motor-hub', name: 'Motor Hub', kind: 'wheel', material: 'steel',
+    tier: 2, research: 80, build: 20, mass: 8, length: 0,
+    breakStrain: 0.10, radius: 22, motor: 260,
   },
   {
-    id: 'piston', name: 'Piston', tier: 2, research: 100, build: 48,
-    kind: 'beam', material: 'piston', length: 96, breakStrain: 0.1, mass: 24,
-    blurb: 'Breathes in and out on a cycle. Legs, launchers, jaws.',
+    id: 'piston', name: 'Piston', kind: 'beam', material: 'steel',
+    tier: 2, research: 100, build: 48, mass: 24, length: 96,
+    breakStrain: 0.10,
   },
   {
-    id: 'coil-spring', name: 'Coil Spring', tier: 3, research: 100, build: 20,
-    kind: 'beam', material: 'spring', length: 96, breakStrain: 0.8, mass: 8,
-    blurb: 'Stores elastic energy. Stretches far before it ever snaps.',
+    id: 'coil-spring', name: 'Coil Spring', kind: 'beam', material: 'steel',
+    tier: 3, research: 100, build: 20, mass: 8, length: 96,
+    breakStrain: 0.80,
   },
   {
-    id: 'rocket', name: 'Rocket', tier: 3, research: 120, build: 60,
-    kind: 'rocket', material: 'brass', thrust: 5200, fuelTicks: 180, mass: 18,
-    blurb: '5,200 thrust for 3 s. Point it wisely — it fires once per run.',
+    id: 'rocket', name: 'Rocket', kind: 'rocket', material: 'steel',
+    tier: 3, research: 120, build: 60, mass: 18, length: 0,
+    breakStrain: 0.10, radius: 5, thrust: 5200, fuelTicks: 180,
   },
   {
-    id: 'lift-balloon', name: 'Lift Balloon', tier: 3, research: 160, build: 32,
-    kind: 'balloon', material: 'cloth', lift: 26000, mass: 4,
-    // Lift is a force: the point's lift acceleration is lift / mass.
-    // 2,600 / 4 = 650 px/s^2, below gravity 1,500 — v1.1 balloons could
-    // not even lift THEMSELVES, let alone a structure. 26,000 / 4 =
-    // 6,500 lifts a lone balloon briskly; welded to a joint carrying one
-    // Scrap Beam (~12 kg total) it is 26,000 / 12 = 2,167, still above
-    // gravity — a balloon supports itself and one beam's worth.
-    blurb: '26,000 of lift. Supports itself and one Scrap Beam.',
+    id: 'lift-balloon', name: 'Lift Balloon', kind: 'balloon', material: 'fabric',
+    tier: 3, research: 160, build: 32, mass: 4, length: 0,
+    breakStrain: 0.18, radius: 5, lift: 26000,
   },
   {
-    id: 'ballast-keel', name: 'Ballast Keel', tier: 4, research: 100, build: 36,
-    kind: 'beam', material: 'steel', length: 96, breakStrain: 0.16, mass: 180,
-    blurb: 'A 2 m weighted member. Counterweight and stability in one weld.',
+    id: 'ballast-keel', name: 'Ballast Keel', kind: 'beam', material: 'steel',
+    tier: 4, research: 100, build: 36, mass: 180, length: 96,
+    breakStrain: 0.16,
   },
   {
-    id: 'armored-plate', name: 'Armored Plate', tier: 4, research: 160, build: 40,
-    kind: 'beam', material: 'plate', length: 96, breakStrain: 0.18, mass: 80,
-    blurb: 'Impact protection. The wrecking ball meets its match.',
+    id: 'armored-plate', name: 'Armored Plate', kind: 'beam', material: 'steel',
+    tier: 4, research: 160, build: 40, mass: 80, length: 96,
+    breakStrain: 0.18,
   },
   {
-    id: 'servo-piston', name: 'Servo Piston', tier: 4, research: 320, build: 72,
-    kind: 'beam', material: 'piston', length: 128, breakStrain: 0.12, mass: 32,
-    blurb: 'Masterwork: heavy controlled machinery. Hold any length you set.',
+    id: 'servo-piston', name: 'Servo Piston', kind: 'beam', material: 'steel',
+    tier: 4, research: 320, build: 72, mass: 32, length: 96,
+    breakStrain: 0.12,
   },
 ];
 
-// Backwards-compatible alias: the catalog is the same array.
-export const PARTS = PARTS_14;
+// The catalog in toolbar order. Freezing it keeps a stray caller from
+// reordering the toolbar by mutating the array.
+export const PARTS_14 = Object.freeze(PART_ROWS.map((row) => Object.freeze({ ...row })));
 
-export const PART_TIERS = [
-  { tier: 1, name: 'SCRAP', minFoundryTier: 1 },
-  { tier: 2, name: 'RIVETED', minFoundryTier: 2 },
-  { tier: 3, name: 'FORGED', minFoundryTier: 4 },
-  { tier: 4, name: 'MASTERWORK', minFoundryTier: 7 },
-];
+// What each catalog tier needs before its licenses can be bought:
+// tier 1 is open from the start, tier 2 needs Foundry Tier 2,
+// tier 3 needs Tier 4, tier 4 needs Tier 7.
+export const PART_TIERS = Object.freeze([
+  Object.freeze({ tier: 1, name: 'Tier I — Scrap', minFoundryTier: 1 }),
+  Object.freeze({ tier: 2, name: 'Tier II — Riveted', minFoundryTier: 2 }),
+  Object.freeze({ tier: 3, name: 'Tier III — Powered', minFoundryTier: 4 }),
+  Object.freeze({ tier: 4, name: 'Tier IV — Heavy', minFoundryTier: 7 }),
+]);
 
+// The licenses a new player already owns: the four tier-1 parts.
+// The save module grants exactly these; deriving them here keeps the
+// two lists from drifting apart.
+export const STARTER_PART_IDS = Object.freeze(
+  PARTS_14.filter((part) => part.tier === 1).map((part) => part.id),
+);
+
+// The catalog row for an id, or undefined when the id is not a part.
+// Callers that need a hard failure (save validation, the compiler)
+// check the result themselves.
 export function partById(id) {
-  return PARTS_14.find((p) => p.id === id) || null;
+  return PARTS_14.find((part) => part.id === id);
 }
 
-export function isPartOwned(owned, id) {
-  return owned.has(id);
-}
-
-// Total research cost of the ten paid licenses: exactly 1,240.
-export function totalResearchCost() {
-  return PARTS_14.reduce((sum, p) => sum + p.research, 0);
-}
-
-// The physics kind a part compiles to. Servo pistons are 'servo' (fixed
-// rest length), coil springs are 'spring' (a COMPLIANT elastic
-// constraint — XPBD, see physics.js solveBeam — it stretches visibly
-// under load instead of holding rigid), plain pistons are 'piston'
-// (breathing rest length), everything else a 'girder' (rigid distance
-// constraint).
+// The solver constraint a beam part becomes. Pistons breathe, springs
+// comply, servos hold still; every other beam is a plain rigid girder
+// constraint whose only personality is its breaking strain.
 export function beamKindForPart(part) {
+  if (part.id === 'piston') return 'piston';
+  if (part.id === 'coil-spring') return 'spring';
   if (part.id === 'servo-piston') return 'servo';
-  if (part.material === 'piston') return 'piston';
-  if (part.material === 'spring') return 'spring';
   return 'girder';
 }
 
-// Parts whose research the player's foundry tier unlocks (licenses still
-// need buying with bank bolts, except Tier I which is granted).
-export function partsForTier(foundryTier) {
-  return PARTS_14.filter((p) => {
-    const tierDef = PART_TIERS[p.tier - 1];
-    return foundryTier >= tierDef.minFoundryTier;
-  });
-}
-
-function emptyResult() {
-  return { points: [], beams: [], wheels: [], rockets: [], balloons: [] };
-}
-
-function makeBeamPart(world, part, x, y, angle, addPoint, addBeam) {
-  const endX = x + Math.cos(angle) * part.length;
-  const endY = y + Math.sin(angle) * part.length;
-  const invMass = 1 / Math.max(1, part.mass);
-  const first = addPoint(world, x, y, invMass, 4);
-  const second = addPoint(world, endX, endY, invMass, 4);
-  if (!first || !second) return null;
-  const beam = addBeam(world, first, second, beamKindForPart(part), part.breakStrain);
-  if (!beam) return null;
-  if (part.id === 'servo-piston') {
-    // A servo holds its placed length: rest is fixed, not oscillating.
-    beam.pistonMin = part.length;
-    beam.pistonMax = part.length;
-  }
-  const out = emptyResult();
-  out.points = [first, second];
-  out.beams = [beam];
-  return out;
-}
-
-function makeWheelPart(world, part, x, y, addPoint) {
-  const p = addPoint(world, x, y, 1 / Math.max(1, part.mass), part.radius);
-  if (!p) return null;
-  const wheel = { point: p, radius: part.radius, motor: part.motor || 0, spin: 0, grip: 0.9 };
-  world.wheels.push(wheel);
-  const out = emptyResult();
-  out.points = [p];
-  out.wheels = [wheel];
-  return out;
-}
-
-function makeRocketPart(world, part, x, y, angle, addPoint) {
-  const p = addPoint(world, x, y, 1 / Math.max(1, part.mass), 5);
-  if (!p) return null;
-  const rocket = {
-    point: p, angle, thrust: part.thrust,
-    fuel: part.fuelTicks, fuelMax: part.fuelTicks, lit: false,
-  };
-  world.rockets.push(rocket);
-  const out = emptyResult();
-  out.points = [p];
-  out.rockets = [rocket];
-  return out;
-}
-
-function makeBalloonPart(world, part, x, y, addPoint) {
-  const p = addPoint(world, x, y, 1 / Math.max(1, part.mass), 5);
-  if (!p) return null;
-  const balloon = { point: p, lift: part.lift, popped: false };
-  world.balloons.push(balloon);
-  const out = emptyResult();
-  out.points = [p];
-  out.balloons = [balloon];
-  return out;
-}
-
-function makeAnchorPart(world, x, y, addPoint) {
-  const p = addPoint(world, x, y, 0, 5);
-  if (!p) return null;
-  const out = emptyResult();
-  out.points = [p];
-  return out;
-}
-
-// Instantiate a part's physics in a world at (x, y) with an angle (for
-// beams: the beam runs from (x, y) at `angle` for `length` px). Returns
-// { points, beams, wheels, rockets, balloons } created, or null when the
-// world is at capacity. The build layer handles welding to nearby points.
-// Beam kinds: piston breathes (rest length oscillates), spring is a full
-// constraint that stretches far before snapping (NOT a tension-only
-// rope), servo holds the length it was placed at (a piston that does not
-// breathe — its blurb promises "hold any length you set").
+// Bolt a point part (wheel, rocket, balloon) onto a fresh joint in the
+// world and return the pieces the compiler needs to finish the job:
+// the new point, and whichever attachment list the part joined. The
+// compiler welds the fresh point onto an existing joint when one is
+// nearby, so a wheel placed on a beam endpoint rolls with the beam
+// instead of falling off on its own.
+//
+// `addPoint` / `addBeam` arrive as arguments (rather than imports) so
+// this stays a pure data-to-world translation with no import cycle
+// back into physics.js.
 export function instantiatePart(world, part, x, y, angle, addPoint, addBeam) {
-  switch (part.kind) {
-    case 'beam':
-      return makeBeamPart(world, part, x, y, angle, addPoint, addBeam);
-    case 'wheel':
-      return makeWheelPart(world, part, x, y, addPoint);
-    case 'rocket':
-      return makeRocketPart(world, part, x, y, angle, addPoint);
-    case 'balloon':
-      return makeBalloonPart(world, part, x, y, addPoint);
-    case 'anchor':
-      return makeAnchorPart(world, x, y, addPoint);
-    default:
-      return null;
+  const out = { points: [], wheels: [], rockets: [], balloons: [] };
+  if (part.kind !== 'wheel' && part.kind !== 'rocket' && part.kind !== 'balloon') {
+    return out;
   }
+  const point = addPoint(world, x, y, 1 / Math.max(part.mass, 0.001), part.radius || 5);
+  if (!point) return out;
+  point.mass = part.mass;
+  out.points.push(point);
+  if (part.kind === 'wheel') {
+    const wheel = {
+      point,
+      radius: part.radius || 22,
+      motor: part.motor || 0,
+      spin: 0,
+      grip: 0.9,
+    };
+    world.wheels.push(wheel);
+    out.wheels.push(wheel);
+  } else if (part.kind === 'rocket') {
+    const rocket = {
+      point,
+      angle: angle || 0,
+      thrust: part.thrust || 0,
+      fuel: part.fuelTicks || 0,
+      fuelMax: part.fuelTicks || 0,
+      lit: false,
+    };
+    world.rockets.push(rocket);
+    out.rockets.push(rocket);
+  } else {
+    const balloon = { point, lift: part.lift || 0, popped: false };
+    world.balloons.push(balloon);
+    out.balloons.push(balloon);
+  }
+  return out;
 }
