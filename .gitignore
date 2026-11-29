@@ -1,0 +1,13 @@
+# Local build output
+out/
+out2/
+
+# Dependencies (none vendored here, but never commit them)
+node_modules/
+
+# OS clutter
+.DS_Store
+
+# Scratch screenshot renders (kept out of the dossier)
+screenshots/_*.png
+screenshots/_*.jpg

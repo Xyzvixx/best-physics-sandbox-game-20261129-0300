@@ -1,0 +1,18 @@
+[
+  {
+    "name": "00-cover-span.jpg",
+    "query": "?shot=span"
+  },
+  {
+    "name": "01-wreck-collapse.jpg",
+    "query": "?shot=wreck"
+  },
+  {
+    "name": "02-build-toolbar.jpg",
+    "query": "?shot=build"
+  },
+  {
+    "name": "03-trial12-results.jpg",
+    "query": "?shot=trial12"
+  }
+]
